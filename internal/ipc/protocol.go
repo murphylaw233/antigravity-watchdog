@@ -20,7 +20,8 @@ const (
 )
 
 // Decision values returned in Reply.Decision.
-// Note: DecisionAllow is an internal coordinator signal; hookclient must never emit "allow" on PreToolUse.
+// Note: Antigravity PreToolUse hooks require "decision":"allow" to pass through cleanly;
+// turn/session hooks (PreInvocation/PostInvocation/SessionStart/Stop) use "{}".
 const (
 	DecisionAllow     = "allow"
 	DecisionDeny      = "deny"

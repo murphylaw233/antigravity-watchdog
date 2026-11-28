@@ -68,6 +68,14 @@ func assertEmptyJSON(t *testing.T, raw []byte) {
 	}
 }
 
+func assertAllowToolJSON(t *testing.T, raw []byte) {
+	t.Helper()
+	m := decodeMap(t, raw)
+	if m["decision"] != "allow" || len(m) != 1 {
+		t.Fatalf("got %q, want {\"decision\":\"allow\"}", string(raw))
+	}
+}
+
 func assertTerminateWithContains(t *testing.T, raw []byte, substrs ...string) {
 	t.Helper()
 	m := decodeMap(t, raw)
@@ -166,17 +174,18 @@ func TestHookClientNormalAndPausedAndCorrupt(t *testing.T) {
 	dir := t.TempDir()
 	offlinePipe := fmt.Sprintf(`\\.\pipe\ag-hook-normal-offline-%d`, os.Getpid())
 
-	// 1. Corrupt state.json -> fail-open {}
+	// 1. Corrupt state.json -> fail-open ({} for turn hooks, {"decision":"allow"} for PreToolUse)
 	corruptPath := filepath.Join(dir, "corrupt.json")
 	if err := os.WriteFile(corruptPath, []byte(`{"global_state":`), 0o600); err != nil {
 		t.Fatalf("WriteFile corrupt: %v", err)
 	}
 	assertEmptyJSON(t, Process([]byte(`{"hookEventName":"PreInvocation","conversationId":"c1"}`), corruptPath, offlinePipe, 300*time.Millisecond))
-	assertEmptyJSON(t, Process([]byte(`{"hookEventName":"PreToolUse","conversationId":"c1"}`), corruptPath, offlinePipe, 300*time.Millisecond))
+	assertAllowToolJSON(t, Process([]byte(`{"hookEventName":"PreToolUse","conversationId":"c1"}`), corruptPath, offlinePipe, 300*time.Millisecond))
 
-	// Missing state.json -> fail-open {}
+	// Missing state.json -> fail-open ({} for turn hooks, {"decision":"allow"} for PreToolUse)
 	missingPath := filepath.Join(dir, "missing.json")
 	assertEmptyJSON(t, Process([]byte(`{"hookEventName":"PreInvocation","conversationId":"c1"}`), missingPath, offlinePipe, 300*time.Millisecond))
+	assertAllowToolJSON(t, Process([]byte(`{"hookEventName":"PreToolUse","conversationId":"c1"}`), missingPath, offlinePipe, 300*time.Millisecond))
 
 	// 2. NORMAL + paused conversation + offline pipe
 	statePath := filepath.Join(dir, "state.json")
@@ -189,12 +198,13 @@ func TestHookClientNormalAndPausedAndCorrupt(t *testing.T) {
 		t.Fatalf("SaveAtomic: %v", err)
 	}
 
-	// Invalid stdin JSON -> fail-open {}
+	// Invalid stdin JSON -> fail-open ({} generically, {"decision":"allow"} when PreToolUse)
 	assertEmptyJSON(t, Process([]byte(`{not-json`), statePath, offlinePipe, 300*time.Millisecond))
+	assertAllowToolJSON(t, Process([]byte(`{"hookEventName":"PreToolUse",not-json`), statePath, offlinePipe, 300*time.Millisecond))
 
-	// NORMAL + offline pipe for non-paused conversation -> fail-open {}
+	// NORMAL + offline pipe for non-paused conversation -> fail-open
 	assertEmptyJSON(t, Process([]byte(`{"hookEventName":"PreInvocation","conversationId":"conv-ok"}`), statePath, offlinePipe, 300*time.Millisecond))
-	assertEmptyJSON(t, Process([]byte(`{"hookEventName":"PreToolUse","conversationId":"conv-ok"}`), statePath, offlinePipe, 300*time.Millisecond))
+	assertAllowToolJSON(t, Process([]byte(`{"hookEventName":"PreToolUse","conversationId":"conv-ok"}`), statePath, offlinePipe, 300*time.Millisecond))
 
 	// Paused conversation -> PreInvocation/PostInvocation terminate, PreToolUse deny
 	out := Process([]byte(`{"hookEventName":"PreInvocation","conversationId":"conv-paused"}`), statePath, offlinePipe, 300*time.Millisecond)
@@ -218,13 +228,15 @@ func TestHookClientNormalAndPausedAndCorrupt(t *testing.T) {
 	}
 	defer ln.Close()
 
-	// Pipe says "allow" -> PreToolUse MUST STILL return "{}" (never "allow")!
+	// Pipe says "allow" -> PreToolUse returns {"decision":"allow"} (required by Antigravity PreToolUse schema)
 	nextReply = ipc.Reply{OK: true, Decision: ipc.DecisionAllow}
 	out = Process([]byte(`{"hookEventName":"PreToolUse","conversationId":"conv-ok"}`), statePath, onlinePipe, 300*time.Millisecond)
-	assertEmptyJSON(t, out)
-	if strings.Contains(string(out), "allow") {
-		t.Fatalf("PreToolUse leaked allow: %s", string(out))
-	}
+	assertAllowToolJSON(t, out)
+
+	// Pipe says !OK -> fail-open
+	nextReply = ipc.Reply{OK: false, Decision: ipc.DecisionDeny, Error: "internal failure"}
+	out = Process([]byte(`{"hookEventName":"PreToolUse","conversationId":"conv-ok"}`), statePath, onlinePipe, 300*time.Millisecond)
+	assertAllowToolJSON(t, out)
 
 	// Pipe says "force_ask" -> PreToolUse returns decision: "force_ask"
 	nextReply = ipc.Reply{OK: true, Decision: ipc.DecisionForceAsk, Reason: "[Watchdog] 检测到短时间内多次重复相同工具调用，请确认是否继续。"}

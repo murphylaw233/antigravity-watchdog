@@ -239,7 +239,7 @@ Antigravity 在所有 Hook 事件的 `stdin` JSON 中均注入 `hookEventName` �
    - `PreToolUse` 返回 `{"decision":"deny","reason":"该任务已触发单任务保护暂停，请确认后解除。"}`。
 4. **正常态（`global_state != "TRIPPED"`）**：
    - 管道在 `300ms` 内返回 `force_ask` 指令（仅针对重复工具调用硬阈值）时，`PreToolUse` 返回 `{"decision":"force_ask","reason":"[Watchdog] 检测到短时间内多次重复相同工具调用，请确认是否继续。"}`。
-   - **其他所有情况均返回 `{}`** —— **禁止返回 `"allow"`**，彻底保留 Antigravity 原生命令审批与沙箱安全边界。
+   - `PreToolUse` 正常放行与 fail-open 时返回 `{"decision":"allow"}`（实测 Antigravity 2.34 要求 `PreToolUse` 必须包含有效 `decision` 字段，否则会拦截所有工具报错 `tool call denied by pre-tool hook:`；其他同组 Hook 如权限提示/context-mode 仍会独立串联裁决）；`PreInvocation`/`PostInvocation`/`SessionStart`/`Stop` 放行与 fail-open 均返回 `{}`。
 5. **在途租约（`IN_FLIGHT` Lease）与活跃时长计时**：
    - 收到 `PreInvocation` 时，将 `conversationId` 标记为 `IN_FLIGHT` 并记录 `in_flight_since`、`transcriptPath` 与单轮起始时间戳；
    - 收到同 `conversationId` 的 `Stop` 时清除 `IN_FLIGHT` 并将该轮活跃耗时累加至该会话的 `active_turn_duration_sec`（涵盖同一 Turn 内 `PreInvocation`/`PostInvocation` 之间的工具执行时间，但**不含** `Stop` 之后等待用户输入的空闲挂机时间）；收到 `PostInvocation` 时更新最近活跃心跳并同步清除无并发 tool 的空窗期标记（若随后立刻进入下一轮 `PreInvocation` 则续接活跃区间）；

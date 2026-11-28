@@ -10,7 +10,10 @@ import (
 	"github.com/murph/antigravity-watchdog/internal/state"
 )
 
-var emptyJSON = []byte("{}")
+var (
+	emptyJSON     = []byte("{}")[:2:2]
+	allowToolJSON = []byte(`{"decision":"allow"}`)[:20:20]
+)
 
 type terminateResponse struct {
 	InjectSteps         []injectStep `json:"injectSteps"`
@@ -30,10 +33,17 @@ type toolDecisionResponse struct {
 	Reason   string `json:"reason"`
 }
 
+func failOpenForEvent(eventName string) []byte {
+	if eventName == "PreToolUse" {
+		return allowToolJSON
+	}
+	return emptyJSON
+}
+
 // Process evaluates a hook stdin payload against the persisted state.json latch and
 // (when not locally blocked) the watchdog named pipe, returning the exact stdout JSON.
-// Any internal/parse failure when state is not TRIPPED fails open with "{}".
-// PreToolUse never emits "allow" so Antigravity's native permission boundary is preserved.
+// Any internal/parse failure when state is not TRIPPED fails open ("{}" for turn/session
+// hooks, and `{"decision":"allow"}` for PreToolUse per Antigravity's PreToolUse schema).
 func Process(stdin []byte, statePath, pipeName string, timeout time.Duration) []byte {
 	trimmed := bytes.TrimSpace(bytes.TrimPrefix(stdin, []byte{0xEF, 0xBB, 0xBF}))
 	if len(trimmed) == 0 {
@@ -42,12 +52,15 @@ func Process(stdin []byte, statePath, pipeName string, timeout time.Duration) []
 
 	var payload ipc.HookPayload
 	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		if bytes.Contains(trimmed, []byte(`"PreToolUse"`)) {
+			return allowToolJSON
+		}
 		return emptyJSON
 	}
 
 	st, err := state.Load(statePath)
 	if err != nil {
-		return emptyJSON
+		return failOpenForEvent(payload.HookEventName)
 	}
 
 	// Highest priority: global TRIPPED latch works completely offline.
@@ -95,15 +108,15 @@ func Process(stdin []byte, statePath, pipeName string, timeout time.Duration) []
 	}
 
 	if pipeName == "" {
-		return emptyJSON
+		return failOpenForEvent(payload.HookEventName)
 	}
 
 	reply, err := ipc.Call(pipeName, ipc.Message{
 		Op:   ipc.OpHookEvent,
 		Hook: &payload,
 	}, timeout)
-	if err != nil {
-		return emptyJSON
+	if err != nil || !reply.OK {
+		return failOpenForEvent(payload.HookEventName)
 	}
 
 	switch payload.HookEventName {
@@ -119,8 +132,7 @@ func Process(stdin []byte, statePath, pipeName string, timeout time.Duration) []
 		case ipc.DecisionForceAsk:
 			return marshalToolDecision(ipc.DecisionForceAsk, nonEmpty(reply.Reason, "[Watchdog] 检测到短时间内多次重复相同工具调用，请确认是否继续。"))
 		default:
-			// Never output "allow" on PreToolUse.
-			return emptyJSON
+			return allowToolJSON
 		}
 	default:
 		return emptyJSON
