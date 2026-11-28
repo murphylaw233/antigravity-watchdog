@@ -171,3 +171,64 @@ func TestWriteAndUnlockIncident(t *testing.T) {
 		t.Errorf("unlock_actor mismatch: got %q", got.UnlockActor)
 	}
 }
+
+func TestStateAndIncidentLoadWithUTF8BOM(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+
+	st := Default()
+	st.GlobalState = StateTripped
+	st.TripID = "trip-bom-1"
+	if err := SaveAtomic(statePath, st); err != nil {
+		t.Fatalf("SaveAtomic failed: %v", err)
+	}
+	rawState, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("ReadFile state: %v", err)
+	}
+	if err := os.WriteFile(statePath, append([]byte{0xEF, 0xBB, 0xBF}, rawState...), 0o644); err != nil {
+		t.Fatalf("WriteFile state with BOM: %v", err)
+	}
+	loadedState, err := Load(statePath)
+	if err != nil {
+		t.Fatalf("state.Load with UTF-8 BOM failed: %v", err)
+	}
+	if loadedState.GlobalState != StateTripped || loadedState.TripID != "trip-bom-1" {
+		t.Fatalf("unexpected BOM state: %+v", loadedState)
+	}
+
+	incPath, err := WriteIncident(dir, Incident{
+		TripID:        "trip-bom-1",
+		TrippedAt:     "2026-11-28T10:00:00Z",
+		Category:      "MANUAL_EMERGENCY",
+		TriggerReason: "bom test",
+	})
+	if err != nil {
+		t.Fatalf("WriteIncident failed: %v", err)
+	}
+	rawInc, err := os.ReadFile(incPath)
+	if err != nil {
+		t.Fatalf("ReadFile incident: %v", err)
+	}
+	if err := os.WriteFile(incPath, append([]byte{0xEF, 0xBB, 0xBF}, rawInc...), 0o644); err != nil {
+		t.Fatalf("WriteFile incident with BOM: %v", err)
+	}
+
+	loadedInc, err := LoadIncident(incPath)
+	if err != nil {
+		t.Fatalf("LoadIncident with UTF-8 BOM failed: %v", err)
+	}
+	if loadedInc.TripID != "trip-bom-1" {
+		t.Fatalf("unexpected LoadIncident TripID: %q", loadedInc.TripID)
+	}
+	if err := MarkIncidentUnlocked(incPath, "bom-admin", time.Date(2026, 11, 28, 10, 5, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("MarkIncidentUnlocked with UTF-8 BOM failed: %v", err)
+	}
+	reloadedInc, err := LoadIncident(incPath)
+	if err != nil {
+		t.Fatalf("LoadIncident after unlock failed: %v", err)
+	}
+	if reloadedInc.UnlockActor != "bom-admin" || reloadedInc.UnlockedAt != "2026-11-28T10:05:00Z" {
+		t.Fatalf("unexpected unlocked incident: %+v", reloadedInc)
+	}
+}

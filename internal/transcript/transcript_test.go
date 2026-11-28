@@ -435,3 +435,32 @@ func TestTailerPollScanThrottleAndSharedWrite(t *testing.T) {
 		t.Fatalf("expected 1 event from conv-late after throttle elapsed, got %+v", events)
 	}
 }
+
+func TestClassifyLineAndTailerWithUTF8BOM(t *testing.T) {
+	line := `{"step_index":9,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":100,"output_tokens":20,"cache_read_tokens":30}`
+	ev, err := ClassifyLine("conv-bom", append([]byte{0xEF, 0xBB, 0xBF}, []byte(line)...))
+	if err != nil {
+		t.Fatalf("ClassifyLine with UTF-8 BOM failed: %v", err)
+	}
+	if ev.Kind != KindSuccessTurn || ev.StepIndex != 9 || ev.TotalTokens() != 150 || ev.UncachedTokens() != 120 {
+		t.Fatalf("unexpected ClassifyLine BOM result: %+v", ev)
+	}
+	if _, err := ClassifyLine("conv-bom", []byte{0xEF, 0xBB, 0xBF, ' ', '\r'}); err == nil {
+		t.Fatal("expected error for BOM-only empty transcript line")
+	}
+
+	tp := filepath.Join(t.TempDir(), "transcript.jsonl")
+	bomFile := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"step_index":1,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","error":"RESOURCE_EXHAUSTED"}`+"\n")...)
+	if err := os.WriteFile(tp, bomFile, 0o644); err != nil {
+		t.Fatalf("write BOM transcript: %v", err)
+	}
+	tailer := NewTailer("")
+	tailer.RegisterFile("conv-bom-tail", tp)
+	events, err := tailer.Poll()
+	if err != nil {
+		t.Fatalf("Tailer Poll BOM failed: %v", err)
+	}
+	if len(events) != 1 || events[0].Kind != KindFatalQuota {
+		t.Fatalf("expected 1 KindFatalQuota from BOM transcript, got %+v", events)
+	}
+}

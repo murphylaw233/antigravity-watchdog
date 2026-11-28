@@ -332,10 +332,13 @@ func TestBehaviorProgressToolsInvocationsAndZeroDisabling(t *testing.T) {
 			gNP.OnInvocationStop("conv-npw", cur.Add(time.Minute))
 			cur = cur.Add(2 * time.Minute)
 		}
-		// 21m active (> 15m) and 21 invocations (> 20) -> WARN.
+		// 21m active (> 15m) and 21 invocations (> 20) -> WARN once.
 		decs := gNP.Tick(cur)
 		if decs["conv-npw"].Action != BehaviorWarn || decs["conv-npw"].Metric != "no_progress" {
 			t.Fatalf("no_progress warn at 21m/21 inv = %+v, want WARN (no_progress)", decs)
+		}
+		if decsDup := gNP.Tick(cur.Add(time.Minute)); len(decsDup) != 0 {
+			t.Fatalf("subsequent Tick must not repeat no_progress warn, got %+v", decsDup)
 		}
 	})
 
@@ -378,6 +381,93 @@ func TestBehaviorProgressToolsInvocationsAndZeroDisabling(t *testing.T) {
 		gDis := NewBehaviorGuard(disabledCfg)
 		if d := gDis.OnTokens("conv-dis", 999_999_999, 999_999_999, t0); d.Action != BehaviorNone {
 			t.Fatalf("disabled guard tokens = %+v, want NONE", d)
+		}
+	})
+}
+
+func TestBehaviorWarnDedupAndIndependentTokenMetrics(t *testing.T) {
+	cfg := config.Default("", "").BehaviorGuard
+	t0 := time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC)
+
+	t.Run("invocations_80pct_warns_once_until_resume", func(t *testing.T) {
+		g := NewBehaviorGuard(cfg)
+		warnCount := 0
+		for i := 1; i <= 79; i++ {
+			ts := t0.Add(time.Duration(i) * time.Second)
+			d := g.OnInvocationStart("conv-inv-dedup", ts)
+			if d.Action == BehaviorWarn {
+				warnCount++
+				if i != 64 || d.Metric != "invocations" {
+					t.Fatalf("unexpected warn at invocation %d: %+v", i, d)
+				}
+			} else if d.Action != BehaviorNone {
+				t.Fatalf("unexpected action at invocation %d: %+v", i, d)
+			}
+			// Tick right after 80% must not re-emit the same invocations warning.
+			if decs := g.Tick(ts.Add(100 * time.Millisecond)); len(decs) != 0 {
+				t.Fatalf("Tick after invocation %d unexpectedly emitted %+v", i, decs)
+			}
+			g.OnInvocationStop("conv-inv-dedup", ts.Add(200*time.Millisecond))
+		}
+		if warnCount != 1 {
+			t.Fatalf("expected exactly 1 invocations 80%% warning across turns 1..79, got %d", warnCount)
+		}
+
+		// Pause at 80, resume with +50% (limit 120), then verify 96 warns once and 97..119 do not spam.
+		if d := g.OnInvocationStart("conv-inv-dedup", t0.Add(80*time.Second)); d.Action != BehaviorPause {
+			t.Fatalf("invocation 80 = %+v, want PAUSE", d)
+		}
+		g.ResumeConversation("conv-inv-dedup", true, t0.Add(81*time.Second))
+		warnAfterResume := 0
+		for i := 81; i <= 119; i++ {
+			ts := t0.Add(time.Duration(i+1) * time.Second)
+			d := g.OnInvocationStart("conv-inv-dedup", ts)
+			if d.Action == BehaviorWarn {
+				warnAfterResume++
+				if i != 96 || d.Metric != "invocations" {
+					t.Fatalf("unexpected post-resume warn at %d: %+v", i, d)
+				}
+			}
+			g.OnInvocationStop("conv-inv-dedup", ts.Add(200*time.Millisecond))
+		}
+		if warnAfterResume != 1 {
+			t.Fatalf("expected 1 post-resume invocations warning, got %d", warnAfterResume)
+		}
+	})
+
+	t.Run("tokens_80pct_dedup_and_uncached_not_shadowed_by_total", func(t *testing.T) {
+		g := NewBehaviorGuard(cfg)
+
+		// Cross 80% total_tokens (40M / 50M) while uncached is only 1M / 5M -> warn total_tokens once.
+		if d := g.OnTokens("conv-tok-indep", 40_000_000, 1_000_000, t0); d.Action != BehaviorWarn || d.Metric != "total_tokens" {
+			t.Fatalf("40M total = %+v, want WARN (total_tokens)", d)
+		}
+		// Subsequent token update still < 100% total and < 80% uncached -> must return NONE (no spam).
+		if d := g.OnTokens("conv-tok-indep", 2_000_000, 1_000_000, t0.Add(time.Minute)); d.Action != BehaviorNone {
+			t.Fatalf("42M total / 2M uncached = %+v, want NONE", d)
+		}
+		// Now uncached crosses 80% (4M / 5M) while total is 45M (< 50M) -> MUST emit uncached_tokens WARN without shadowing!
+		if d := g.OnTokens("conv-tok-indep", 3_000_000, 2_000_000, t0.Add(2*time.Minute)); d.Action != BehaviorWarn || d.Metric != "uncached_tokens" {
+			t.Fatalf("45M total / 4M uncached = %+v, want WARN (uncached_tokens)", d)
+		}
+		// Subsequent update < 100% on both -> must NOT spam either warning again.
+		if d := g.OnTokens("conv-tok-indep", 1_000_000, 500_000, t0.Add(3*time.Minute)); d.Action != BehaviorNone {
+			t.Fatalf("46M total / 4.5M uncached = %+v, want NONE", d)
+		}
+		// Hitting 100% uncached still pauses.
+		if d := g.OnTokens("conv-tok-indep", 500_000, 500_000, t0.Add(4*time.Minute)); d.Action != BehaviorPause || d.Metric != "uncached_tokens" {
+			t.Fatalf("46.5M total / 5M uncached = %+v, want PAUSE (uncached_tokens)", d)
+		}
+	})
+
+	t.Run("100pct_pause_beats_80pct_warn", func(t *testing.T) {
+		g := NewBehaviorGuard(cfg)
+		if d := g.OnTokens("conv-prio", 39_000_000, 3_900_000, t0); d.Action != BehaviorNone {
+			t.Fatalf("initial = %+v, want NONE", d)
+		}
+		// Crosses 80% total (40M) AND 100% uncached (5M) simultaneously -> PAUSE wins.
+		if d := g.OnTokens("conv-prio", 1_000_000, 1_100_000, t0.Add(time.Minute)); d.Action != BehaviorPause || d.Metric != "uncached_tokens" {
+			t.Fatalf("expected PAUSE priority over 80%% WARN, got %+v", d)
 		}
 	})
 }

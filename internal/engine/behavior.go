@@ -342,7 +342,6 @@ func (g *BehaviorGuard) Tick(now time.Time) map[string]BehaviorDecision {
 			c.pauseMetric = d.Metric
 			decisions[convID] = d
 		case BehaviorWarn:
-			c.warnedTick[d.Metric] = true
 			decisions[convID] = d
 		}
 	}
@@ -470,14 +469,16 @@ func (g *BehaviorGuard) evaluateTokenBudgetsLocked(c *convTracker) BehaviorDecis
 		}
 	}
 
-	if g.cfg.BudgetMaxTotalTokens > 0 && reachedRatioInt64(c.totalTokens, maxTotal, 4, 5) {
+	if g.cfg.BudgetMaxTotalTokens > 0 && reachedRatioInt64(c.totalTokens, maxTotal, 4, 5) && !c.warnedTick["total_tokens"] {
+		c.warnedTick["total_tokens"] = true
 		return BehaviorDecision{
 			Action: BehaviorWarn,
 			Reason: fmt.Sprintf("total token usage reached 80%% of budget (%d / %d)", c.totalTokens, maxTotal),
 			Metric: "total_tokens",
 		}
 	}
-	if g.cfg.BudgetMaxUncachedTokens > 0 && reachedRatioInt64(c.uncachedTokens, maxUncached, 4, 5) {
+	if g.cfg.BudgetMaxUncachedTokens > 0 && reachedRatioInt64(c.uncachedTokens, maxUncached, 4, 5) && !c.warnedTick["uncached_tokens"] {
+		c.warnedTick["uncached_tokens"] = true
 		return BehaviorDecision{
 			Action: BehaviorWarn,
 			Reason: fmt.Sprintf("uncached token usage reached 80%% of budget (%d / %d)", c.uncachedTokens, maxUncached),
@@ -487,7 +488,7 @@ func (g *BehaviorGuard) evaluateTokenBudgetsLocked(c *convTracker) BehaviorDecis
 	return BehaviorDecision{Action: BehaviorNone}
 }
 
-func (g *BehaviorGuard) evaluateTimeAndCountLocked(c *convTracker, now time.Time, dedupeWarn bool) BehaviorDecision {
+func (g *BehaviorGuard) evaluateTimeAndCountLocked(c *convTracker, now time.Time, includeTimerWarnings bool) BehaviorDecision {
 	active := c.liveActive(now)
 	activeSinceProgress := active - c.progressAnchorActive
 	if activeSinceProgress < 0 {
@@ -519,33 +520,34 @@ func (g *BehaviorGuard) evaluateTimeAndCountLocked(c *convTracker, now time.Time
 		}
 	}
 
-	if g.cfg.BudgetMaxInvocations > 0 && reachedRatioInt64(int64(c.invocations), int64(maxInv), 4, 5) {
-		if !dedupeWarn || !c.warnedTick["invocations"] {
-			return BehaviorDecision{
-				Action: BehaviorWarn,
-				Reason: fmt.Sprintf("invocations reached 80%% of budget (%d / %d)", c.invocations, maxInv),
-				Metric: "invocations",
-			}
+	if g.cfg.BudgetMaxInvocations > 0 && reachedRatioInt64(int64(c.invocations), int64(maxInv), 4, 5) && !c.warnedTick["invocations"] {
+		c.warnedTick["invocations"] = true
+		return BehaviorDecision{
+			Action: BehaviorWarn,
+			Reason: fmt.Sprintf("invocations reached 80%% of budget (%d / %d)", c.invocations, maxInv),
+			Metric: "invocations",
 		}
 	}
-	if g.cfg.BudgetMaxActiveMin > 0 && reachedRatioInt64(int64(active), int64(maxActiveDur), 4, 5) {
-		if !dedupeWarn || !c.warnedTick["active_time"] {
-			return BehaviorDecision{
-				Action: BehaviorWarn,
-				Reason: fmt.Sprintf("active turn time reached 80%% of budget (%.1fm / %.1fm)", active.Minutes(), maxActiveDur.Minutes()),
-				Metric: "active_time",
-			}
+	if !includeTimerWarnings {
+		return BehaviorDecision{Action: BehaviorNone}
+	}
+	if g.cfg.BudgetMaxActiveMin > 0 && reachedRatioInt64(int64(active), int64(maxActiveDur), 4, 5) && !c.warnedTick["active_time"] {
+		c.warnedTick["active_time"] = true
+		return BehaviorDecision{
+			Action: BehaviorWarn,
+			Reason: fmt.Sprintf("active turn time reached 80%% of budget (%.1fm / %.1fm)", active.Minutes(), maxActiveDur.Minutes()),
+			Metric: "active_time",
 		}
 	}
 	if g.cfg.NoProgressWarnMin > 0 &&
 		activeSinceProgress >= time.Duration(g.cfg.NoProgressWarnMin)*time.Minute &&
-		c.invocationsSinceProgress > noProgressWarnInvocations {
-		if !dedupeWarn || !c.warnedTick["no_progress"] {
-			return BehaviorDecision{
-				Action: BehaviorWarn,
-				Reason: fmt.Sprintf("no substantive progress for %.1fm across %d invocations", activeSinceProgress.Minutes(), c.invocationsSinceProgress),
-				Metric: "no_progress",
-			}
+		c.invocationsSinceProgress > noProgressWarnInvocations &&
+		!c.warnedTick["no_progress"] {
+		c.warnedTick["no_progress"] = true
+		return BehaviorDecision{
+			Action: BehaviorWarn,
+			Reason: fmt.Sprintf("no substantive progress for %.1fm across %d invocations", activeSinceProgress.Minutes(), c.invocationsSinceProgress),
+			Metric: "no_progress",
 		}
 	}
 

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -123,5 +124,31 @@ func TestConfigLoadInvalidReturnsError(t *testing.T) {
 	path := filepath.Join(dir, "missing.json")
 	if _, err := Load(path); err == nil {
 		t.Fatal("expected error for missing config file")
+	}
+}
+
+func TestConfigLoadWithUTF8BOM(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+
+	want := Default(`C:\Users\murph`, "S-1-5-21-1000")
+	if err := SaveAtomic(path, want); err != nil {
+		t.Fatalf("SaveAtomic failed: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	withBOM := append([]byte{0xEF, 0xBB, 0xBF}, raw...)
+	if err := os.WriteFile(path, withBOM, 0o644); err != nil {
+		t.Fatalf("WriteFile with BOM failed: %v", err)
+	}
+
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load with UTF-8 BOM failed: %v", err)
+	}
+	if got.UserProfile != want.UserProfile || got.UserSID != want.UserSID {
+		t.Fatalf("BOM config mismatch: got %+v, want %+v", got, want)
 	}
 }

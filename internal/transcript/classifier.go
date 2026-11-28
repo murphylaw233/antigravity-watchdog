@@ -74,7 +74,7 @@ var (
 // ClassifyLine parses and classifies a single JSON line from transcript.jsonl
 // according to Spec 5.2 rules.
 func ClassifyLine(convID string, rawLine []byte) (ParsedEvent, error) {
-	trimmed := bytes.TrimSpace(rawLine)
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(rawLine, []byte{0xEF, 0xBB, 0xBF}))
 	if len(trimmed) == 0 {
 		return ParsedEvent{}, errors.New("empty transcript line")
 	}

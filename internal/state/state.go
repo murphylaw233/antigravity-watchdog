@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -119,6 +120,7 @@ func Load(path string) (State, error) {
 	if err != nil {
 		return State{}, fmt.Errorf("read state %q: %w", path, err)
 	}
+	data = bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
 	var st State
 	if err := json.Unmarshal(data, &st); err != nil {
 		return State{}, fmt.Errorf("parse state %q: %w", path, err)

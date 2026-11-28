@@ -54,6 +54,7 @@ type UninstallOptions struct {
 }
 
 type installDeps struct {
+	resolveTargetUser  func(overrideProfile, overrideSID string) (string, string, error)
 	applyACLs          func(dataDir, userSID string) error
 	registerService    func(name, exePath string, cfg mgr.Config, startNow bool, args ...string) error
 	unregisterService  func(name string) error
@@ -63,6 +64,7 @@ type installDeps struct {
 
 func defaultInstallDeps() installDeps {
 	return installDeps{
+		resolveTargetUser:  ResolveTargetUser,
 		applyACLs:          EnsureProgramDataACLs,
 		registerService:    registerWindowsService,
 		unregisterService:  unregisterWindowsService,
@@ -111,7 +113,11 @@ func Install(opts InstallOptions) error {
 func installWithDeps(opts InstallOptions, deps installDeps) error {
 	opts = normalizeInstallOptions(opts)
 
-	profile, sid, err := ResolveTargetUser(opts.UserProfile, opts.UserSID)
+	resolveUser := deps.resolveTargetUser
+	if resolveUser == nil {
+		resolveUser = ResolveTargetUser
+	}
+	profile, sid, err := resolveUser(opts.UserProfile, opts.UserSID)
 	if err != nil {
 		return err
 	}
@@ -190,12 +196,29 @@ func uninstallWithDeps(opts UninstallOptions, deps installDeps) error {
 		errs = append(errs, err)
 	}
 
+	resolveUser := deps.resolveTargetUser
+	if resolveUser == nil {
+		resolveUser = ResolveTargetUser
+	}
+
 	hooksPath := strings.TrimSpace(opts.HooksPathOverride)
 	if hooksPath == "" {
-		if profile, _, err := ResolveTargetUser(opts.UserProfile, opts.UserSID); err == nil {
-			hooksPath = filepath.Join(profile, ".gemini", "config", "hooks.json")
-		} else if strings.TrimSpace(opts.UserProfile) != "" {
-			hooksPath = filepath.Join(filepath.Clean(opts.UserProfile), ".gemini", "config", "hooks.json")
+		hasExplicitTarget := strings.TrimSpace(opts.UserProfile) != "" || strings.TrimSpace(opts.UserSID) != ""
+		if !hasExplicitTarget {
+			hooksPath = resolveHooksPathFromConfig(opts.DataDir)
+		}
+		if hooksPath == "" {
+			if profile, _, err := resolveUser(opts.UserProfile, opts.UserSID); err == nil {
+				hooksPath = filepath.Join(profile, ".gemini", "config", "hooks.json")
+			} else if strings.TrimSpace(opts.UserProfile) != "" {
+				cleanProfile := filepath.Clean(opts.UserProfile)
+				if info, statErr := os.Stat(filepath.Join(cleanProfile, ".gemini")); statErr == nil && info.IsDir() {
+					hooksPath = filepath.Join(cleanProfile, ".gemini", "config", "hooks.json")
+				}
+			}
+		}
+		if hooksPath == "" {
+			hooksPath = resolveHooksPathFromConfig(opts.DataDir)
 		}
 	}
 	if hooksPath != "" {
@@ -211,6 +234,24 @@ func uninstallWithDeps(opts UninstallOptions, deps installDeps) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+func resolveHooksPathFromConfig(dataDir string) string {
+	if strings.TrimSpace(dataDir) == "" {
+		return ""
+	}
+	cfg, err := config.Load(filepath.Join(dataDir, "config.json"))
+	if err != nil {
+		return ""
+	}
+	geminiRoot := strings.TrimSpace(cfg.GeminiRoot)
+	if geminiRoot == "" && strings.TrimSpace(cfg.UserProfile) != "" {
+		geminiRoot = filepath.Join(filepath.Clean(cfg.UserProfile), ".gemini")
+	}
+	if geminiRoot == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Clean(geminiRoot), "config", "hooks.json")
 }
 
 func registerWindowsService(name, exePath string, cfg mgr.Config, startNow bool, args ...string) error {

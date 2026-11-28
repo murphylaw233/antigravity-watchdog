@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -78,39 +79,49 @@ func WriteIncident(dir string, inc Incident) (string, error) {
 	filename := fmt.Sprintf("%s_%s.json", ts.Format("20060102T150405Z"), tripID)
 	fullPath := filepath.Join(dir, filename)
 
-	data, err := json.MarshalIndent(inc, "", "  ")
-	if err != nil {
-		return "", fmt.Errorf("marshal incident: %w", err)
-	}
-	data = append(data, '\n')
-
-	if err := writeFileAtomic(fullPath, data); err != nil {
+	if err := SaveIncidentAtomic(fullPath, inc); err != nil {
 		return "", err
 	}
 	return fullPath, nil
 }
 
+// LoadIncident reads and parses an incident snapshot using Windows shared-read flags,
+// stripping any optional leading UTF-8 BOM.
+func LoadIncident(path string) (Incident, error) {
+	data, err := readFileShared(path)
+	if err != nil {
+		return Incident{}, fmt.Errorf("read incident %q: %w", path, err)
+	}
+	data = bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
+	var inc Incident
+	if err := json.Unmarshal(data, &inc); err != nil {
+		return Incident{}, fmt.Errorf("parse incident %q: %w", path, err)
+	}
+	inc.normalize()
+	return inc, nil
+}
+
+// SaveIncidentAtomic normalizes and atomically writes inc to path.
+func SaveIncidentAtomic(path string, inc Incident) error {
+	inc.normalize()
+	data, err := json.MarshalIndent(inc, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal incident: %w", err)
+	}
+	data = append(data, '\n')
+	return writeFileAtomic(path, data)
+}
+
 // MarkIncidentUnlocked reads an existing incident snapshot and atomically records
 // the unlock timestamp and actor.
 func MarkIncidentUnlocked(path, actor string, unlockedAt time.Time) error {
-	data, err := readFileShared(path)
+	inc, err := LoadIncident(path)
 	if err != nil {
-		return fmt.Errorf("read incident %q: %w", path, err)
+		return err
 	}
-	var inc Incident
-	if err := json.Unmarshal(data, &inc); err != nil {
-		return fmt.Errorf("parse incident %q: %w", path, err)
-	}
-	inc.normalize()
 	inc.UnlockedAt = unlockedAt.UTC().Format(time.RFC3339)
 	inc.UnlockActor = actor
-
-	updated, err := json.MarshalIndent(inc, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal unlocked incident: %w", err)
-	}
-	updated = append(updated, '\n')
-	return writeFileAtomic(path, updated)
+	return SaveIncidentAtomic(path, inc)
 }
 
 func sanitizeFilenameComponent(s string) string {

@@ -1419,3 +1419,268 @@ func TestCoordinatorSilentStallIsolatedPerConversation(t *testing.T) {
 		t.Fatalf("new stall episode on conv-A after own activity should trip, got state=%s faults=%+v", snap3.GlobalState, snap3.RecentFaults)
 	}
 }
+
+func TestCoordinatorProbeGenFenceAndIdleWakeupGrace(t *testing.T) {
+	t.Run("stale_fallback_probe_discarded_after_HandleProbeReport", func(t *testing.T) {
+		t0 := time.Date(2026, 11, 28, 15, 0, 0, 0, time.UTC)
+		tmp := t.TempDir()
+		clk := newFakeClock(t0)
+
+		probeStarted := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		slowFailProbe := ProbeFunc(func(ctx context.Context) (bool, string) {
+			close(probeStarted)
+			<-releaseProbe
+			return false, "stale session0 timeout"
+		})
+
+		coord, err := NewCoordinator(newTestConfig(filepath.Join(tmp, "gemini")), filepath.Join(tmp, "data"), CoordinatorDeps{
+			WFP:      &mockWFP{},
+			ProcNet:  &mockProcNet{},
+			Probe:    slowFailProbe,
+			Notifier: &mockNotifier{},
+			NowFn:    clk.Now,
+			BootTime: t0,
+		})
+		if err != nil {
+			t.Fatalf("NewCoordinator failed: %v", err)
+		}
+
+		// Start an IN_FLIGHT conversation so any recorded probe failure would trigger PROBE_EDGE_FAIL.
+		coord.HandleHookEvent(ipc.Message{
+			Op:   ipc.OpHookEvent,
+			Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-fence"},
+		})
+
+		tickDone := make(chan struct{})
+		go func() {
+			coord.Tick(t0.Add(1 * time.Second))
+			close(tickDone)
+		}()
+		<-probeStarted
+
+		// Newer Tray report arrives while Session 0 fallback probe is still in-flight.
+		clk.Set(t0.Add(2 * time.Second))
+		coord.HandleProbeReport(ipc.ProbeReport{Reachable: true, Source: "tray"})
+
+		// Now release the stale Session 0 failure -> probeGen++ must discard it completely.
+		close(releaseProbe)
+		<-tickDone
+
+		out := coord.LastProbeOutcome()
+		if !out.Reachable || out.ConsecutiveFails != 0 {
+			t.Fatalf("stale fallback probe overwrote newer Tray report: %+v", out)
+		}
+		if snap := coord.StateSnapshot(); snap.GlobalState != state.StateNormal || len(snap.RecentFaults) != 0 {
+			t.Fatalf("stale fallback probe triggered breaker transition: state=%s faults=%+v", snap.GlobalState, snap.RecentFaults)
+		}
+	})
+
+	t.Run("idle_tray_stays_non_stale_and_waits_for_wakeup_grace", func(t *testing.T) {
+		t0 := time.Date(2026, 11, 28, 16, 0, 0, 0, time.UTC)
+
+		// Case 1: Tray is idle >20s, PreInvocation starts, Session 0 waits during grace, and woken Tray reports.
+		tmp1 := t.TempDir()
+		clk1 := newFakeClock(t0)
+		probeMock1 := &mockProbeRunner{reachable: true}
+		coord1, err := NewCoordinator(newTestConfig(filepath.Join(tmp1, "gemini")), filepath.Join(tmp1, "data"), CoordinatorDeps{
+			WFP:      &mockWFP{},
+			ProcNet:  &mockProcNet{},
+			Probe:    probeMock1,
+			Notifier: &mockNotifier{},
+			NowFn:    clk1.Now,
+			BootTime: t0,
+		})
+		if err != nil {
+			t.Fatalf("NewCoordinator case 1 failed: %v", err)
+		}
+
+		// Tray reports reachable while idle at t0.
+		coord1.HandleProbeReport(ipc.ProbeReport{Reachable: true, Source: "tray"})
+
+		// Idle for 25s (>16s active stale threshold, <68s idle threshold) -> Session 0 must stay quiet.
+		coord1.Tick(clk1.Advance(25 * time.Second))
+		if probeMock1.Calls() != 0 {
+			t.Fatalf("expected 0 fallback calls during 25s idle sleep, got %d", probeMock1.Calls())
+		}
+
+		// PreInvocation starts at +25s -> enters wakeup grace window.
+		coord1.HandleHookEvent(ipc.Message{
+			Op:   ipc.OpHookEvent,
+			Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-wake"},
+		})
+		coord1.Tick(clk1.Advance(4 * time.Second)) // +29s (+4s after PreInvocation)
+		coord1.Tick(clk1.Advance(4 * time.Second)) // +33s (+8s after PreInvocation)
+		if probeMock1.Calls() != 0 {
+			t.Fatalf("Session 0 hijacked probe during wakeup grace, calls=%d", probeMock1.Calls())
+		}
+
+		// Woken Tray reports reachable at +34s -> Session 0 stays at 0 calls.
+		clk1.Advance(1 * time.Second)
+		coord1.HandleProbeReport(ipc.ProbeReport{Reachable: true, Source: "tray"})
+		coord1.Tick(clk1.Advance(8 * time.Second))
+		if probeMock1.Calls() != 0 {
+			t.Fatalf("expected 0 fallback calls after woken Tray reported, got %d", probeMock1.Calls())
+		}
+
+		// Case 2: Tray actually died while idle -> Session 0 waits through grace, then takes over smoothly.
+		tmp2 := t.TempDir()
+		clk2 := newFakeClock(t0)
+		probeMock2 := &mockProbeRunner{reachable: false, errText: "fallback dead"}
+		coord2, err := NewCoordinator(newTestConfig(filepath.Join(tmp2, "gemini")), filepath.Join(tmp2, "data"), CoordinatorDeps{
+			WFP:      &mockWFP{},
+			ProcNet:  &mockProcNet{},
+			Probe:    probeMock2,
+			Notifier: &mockNotifier{},
+			NowFn:    clk2.Now,
+			BootTime: t0,
+		})
+		if err != nil {
+			t.Fatalf("NewCoordinator case 2 failed: %v", err)
+		}
+
+		coord2.HandleProbeReport(ipc.ProbeReport{Reachable: true, Source: "tray"})
+		clk2.Advance(25 * time.Second)
+		coord2.HandleHookEvent(ipc.Message{
+			Op:   ipc.OpHookEvent,
+			Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-dead-tray"},
+		})
+
+		coord2.Tick(clk2.Advance(6 * time.Second)) // +6s into grace
+		coord2.Tick(clk2.Advance(4 * time.Second)) // +10s into grace
+		if probeMock2.Calls() != 0 {
+			t.Fatalf("expected 0 fallback calls within wakeup grace, got %d", probeMock2.Calls())
+		}
+
+		// Advance past 12s wakeup grace (+13s after PreInvocation, 38s since last Tray report > 16s) -> takeover!
+		coord2.Tick(clk2.Advance(3 * time.Second))
+		if probeMock2.Calls() != 1 {
+			t.Fatalf("expected Session 0 takeover after wakeup grace expired, got calls=%d", probeMock2.Calls())
+		}
+		if snap := coord2.StateSnapshot(); snap.GlobalState != state.StateDegraded {
+			t.Fatalf("expected DEGRADED on Session 0 takeover fail, got %s", snap.GlobalState)
+		}
+	})
+}
+
+func TestCoordinatorColdStartTrippedManualTripUpdatesIncidentActions(t *testing.T) {
+	t0 := time.Date(2026, 11, 28, 17, 0, 0, 0, time.UTC)
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	incDir := filepath.Join(dataDir, "incidents")
+
+	const tripID = "trip-cold-manual-1"
+	if err := state.SaveAtomic(filepath.Join(dataDir, "state.json"), state.State{
+		SchemaVersion: state.CurrentSchemaVersion,
+		GlobalState:   state.StateTripped,
+		WFPGateActive: false,
+		TripID:        tripID,
+		TripCategory:  CategoryNetworkConsecutive,
+		TripReason:    "3 consecutive faults",
+		TrippedAt:     "2026-11-28T16:50:00Z",
+		UpdatedAt:     "2026-11-28T16:50:00Z",
+	}); err != nil {
+		t.Fatalf("SaveAtomic state: %v", err)
+	}
+	incPath, err := state.WriteIncident(incDir, state.Incident{
+		TripID:        tripID,
+		StartedAt:     "2026-11-28T16:45:00Z",
+		TrippedAt:     "2026-11-28T16:50:00Z",
+		DurationSec:   300,
+		Category:      CategoryNetworkConsecutive,
+		TriggerReason: "3 consecutive faults",
+		ActionsTaken: state.IncidentActions{
+			Stage1HookLatched:    true,
+			Stage2WFPEnabled:     false,
+			DisconnectedTCPCount: 0,
+		},
+	})
+	if err != nil {
+		t.Fatalf("WriteIncident: %v", err)
+	}
+
+	clk := newFakeClock(t0)
+	wfpMock := &mockWFP{killedCount: 4}
+	procMock := &mockProcNet{
+		procs: []procnet.ServerProcess{{PID: 7070, ExePath: `C:\Antigravity\language_server.exe`, ParentPID: 1}},
+	}
+	coord, err := NewCoordinator(newTestConfig(filepath.Join(tmp, "gemini")), dataDir, CoordinatorDeps{
+		WFP:      wfpMock,
+		ProcNet:  procMock,
+		Probe:    &mockProbeRunner{reachable: true},
+		Notifier: &mockNotifier{},
+		NowFn:    clk.Now,
+		BootTime: t0,
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator failed: %v", err)
+	}
+	if wfpMock.Active() {
+		t.Fatal("cold-start must NOT auto-engage WFP")
+	}
+
+	reply := coord.HandleControl(ipc.Message{Op: ipc.OpTrip, Reason: "manual stop after restart"})
+	if !reply.OK || reply.State == nil || !reply.State.WFPGateActive {
+		t.Fatalf("OpTrip after cold-start TRIPPED = %+v, want WFPGateActive=true", reply)
+	}
+
+	gotPath, updatedInc := findOnlyIncident(t, dataDir)
+	if gotPath != incPath {
+		t.Fatalf("incident path changed: got %q, want %q", gotPath, incPath)
+	}
+	if !updatedInc.ActionsTaken.Stage1HookLatched || !updatedInc.ActionsTaken.Stage2WFPEnabled || updatedInc.ActionsTaken.DisconnectedTCPCount != 4 {
+		t.Fatalf("incident actions_taken not updated after manual OpTrip: %+v", updatedInc.ActionsTaken)
+	}
+}
+
+func TestCoordinatorOpStatusAlertCursorProgression(t *testing.T) {
+	t0 := time.Date(2026, 11, 28, 18, 0, 0, 0, time.UTC)
+	tmp := t.TempDir()
+	clk := newFakeClock(t0)
+	coord, err := NewCoordinator(newTestConfig(filepath.Join(tmp, "gemini")), filepath.Join(tmp, "data"), CoordinatorDeps{
+		WFP:      &mockWFP{},
+		ProcNet:  &mockProcNet{},
+		Probe:    &mockProbeRunner{reachable: true},
+		Notifier: &mockNotifier{},
+		NowFn:    clk.Now,
+		BootTime: t0,
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator failed: %v", err)
+	}
+
+	st0 := coord.HandleControl(ipc.Message{Op: ipc.OpStatus})
+	if !st0.OK || st0.LatestAlertID != 0 || len(st0.Alerts) != 0 {
+		t.Fatalf("initial OpStatus = %+v, want empty alerts", st0)
+	}
+
+	coord.HandleHookEvent(ipc.Message{
+		Op:   ipc.OpHookEvent,
+		Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-alerts"},
+	})
+	for i := 1; i <= 5; i++ {
+		clk.Advance(2 * time.Second)
+		coord.HandleHookEvent(ipc.Message{
+			Op: ipc.OpHookEvent,
+			Hook: &ipc.HookPayload{
+				HookEventName:  "PreToolUse",
+				ConversationID: "conv-alerts",
+				ToolCall:       &ipc.ToolCall{Name: "read_file", Args: map[string]any{"path": "x.go"}},
+			},
+		})
+	}
+
+	st1 := coord.HandleControl(ipc.Message{Op: ipc.OpStatus, SinceAlertID: 0})
+	if len(st1.Alerts) != 3 || st1.LatestAlertID != 3 {
+		t.Fatalf("expected 3 alerts (2x WARN + 1x FORCE_ASK), got alerts=%+v latest=%d", st1.Alerts, st1.LatestAlertID)
+	}
+	if st1.Alerts[2].Title != "Watchdog 重复工具调用确认" {
+		t.Fatalf("expected 3rd alert to be BehaviorForceAsk, got %+v", st1.Alerts[2])
+	}
+
+	coord.HandleControl(ipc.Message{Op: ipc.OpTrip, Reason: "manual stop"})
+	st2 := coord.HandleControl(ipc.Message{Op: ipc.OpStatus, SinceAlertID: st1.LatestAlertID})
+	if len(st2.Alerts) != 1 || st2.Alerts[0].ID != 4 || st2.LatestAlertID != 4 {
+		t.Fatalf("expected only alert #4 after cursor=3, got alerts=%+v latest=%d", st2.Alerts, st2.LatestAlertID)
+	}
+}

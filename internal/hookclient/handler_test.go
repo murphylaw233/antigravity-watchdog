@@ -280,3 +280,34 @@ func TestHookClientLatencyBudget(t *testing.T) {
 		t.Fatalf("average latency %v >= 5ms budget", avg)
 	}
 }
+
+func TestHookClientUTF8BOMStdinAndState(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	offlinePipe := fmt.Sprintf(`\\.\pipe\ag-hook-bom-offline-%d`, os.Getpid())
+
+	st := state.Default()
+	st.GlobalState = state.StateTripped
+	st.TripID = "trip-bom"
+	st.TripReason = "bom trip check"
+	if err := state.SaveAtomic(statePath, st); err != nil {
+		t.Fatalf("SaveAtomic: %v", err)
+	}
+	rawState, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("ReadFile state: %v", err)
+	}
+	if err := os.WriteFile(statePath, append([]byte{0xEF, 0xBB, 0xBF}, rawState...), 0o600); err != nil {
+		t.Fatalf("WriteFile state with BOM: %v", err)
+	}
+
+	bomStdin := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"hookEventName":"PreInvocation","conversationId":"conv-bom"}`)...)
+	out := Process(bomStdin, statePath, offlinePipe, 300*time.Millisecond)
+	assertTerminateWithContains(t, out, "trip-bom")
+
+	bomToolStdin := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"hookEventName":"PreToolUse","conversationId":"conv-bom"}`)...)
+	m := decodeMap(t, Process(bomToolStdin, statePath, offlinePipe, 300*time.Millisecond))
+	if m["decision"] != "deny" {
+		t.Fatalf("BOM PreToolUse while TRIPPED decision = %v, want deny", m["decision"])
+	}
+}

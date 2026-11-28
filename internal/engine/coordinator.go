@@ -37,6 +37,7 @@ const (
 	activeCoolDownWindow       = 60 * time.Second
 	minTrayStaleThreshold      = 16 * time.Second
 	maxRecordedProbeErrors     = 10
+	maxAlertRingSize           = 32
 )
 
 // Notifier emits desktop toast notifications for state transitions and guardrail alerts.
@@ -143,16 +144,18 @@ type Coordinator struct {
 	lastStepIndex      map[string]int
 	convTranscriptPath map[string]string
 
-	lastActivityAt   time.Time
-	lastTailerScan   time.Time
-	lastProcNetAt    time.Time
-	lastTrayProbeAt  time.Time
-	lastProbeAt      time.Time
-	probeInFlight    bool
-	probeGen         uint64
-	lastProbeOutcome probe.Outcome
-	probeFailCount   int
-	probeErrors      []string
+	lastActivityAt            time.Time
+	lastTailerScan            time.Time
+	lastProcNetAt             time.Time
+	lastTrayProbeAt           time.Time
+	lastTrayProbeWasActive    bool
+	inFlightWakeGraceDeadline time.Time
+	lastProbeAt               time.Time
+	probeInFlight             bool
+	probeGen                  uint64
+	lastProbeOutcome          probe.Outcome
+	probeFailCount            int
+	probeErrors               []string
 
 	lastChurnCount int
 
@@ -163,6 +166,9 @@ type Coordinator struct {
 	boundPIDs         []uint32
 	lastIncidentPath  string
 	lastIncident      *state.Incident
+
+	nextAlertID uint64
+	alertRing   []ipc.ToastAlert
 }
 
 // NewCoordinator constructs a Coordinator, restores any persisted state.json without
@@ -400,9 +406,10 @@ func (c *Coordinator) handlePreInvocationLocked(convID, transcriptPath string, n
 			return c.pausedTerminateReply(dec.Reason)
 		}
 		if dec.Action == BehaviorWarn {
-			c.notifier.NotifyToast(ToastLevelWarn, "Watchdog 行为护栏预警", fmt.Sprintf("会话 %s：%s", convID, dec.Reason))
+			c.notifyToastLocked(now, ToastLevelWarn, "Watchdog 行为护栏预警", fmt.Sprintf("会话 %s：%s", convID, dec.Reason))
 		}
 
+		wasEmpty := len(c.inFlight) == 0
 		path := transcriptPath
 		if path == "" {
 			path = c.convTranscriptPath[convID]
@@ -412,6 +419,9 @@ func (c *Coordinator) handlePreInvocationLocked(convID, transcriptPath string, n
 			lastLeaseAt:    now,
 			lastActivityAt: now,
 			transcriptPath: path,
+		}
+		if wasEmpty && !c.lastTrayProbeAt.IsZero() && !c.lastTrayProbeWasActive {
+			c.inFlightWakeGraceDeadline = now.Add(c.trayWakeGraceDuration())
 		}
 		c.saveStateLocked(now)
 	}
@@ -469,14 +479,14 @@ func (c *Coordinator) handlePreToolUseLocked(convID string, tc *ipc.ToolCall, no
 			dec := c.behavior.OnToolUse(convID, tc.Name, tc.Args, now)
 			switch dec.Action {
 			case BehaviorForceAsk:
-				c.notifier.NotifyToast(ToastLevelWarn, "Watchdog 重复工具调用确认", dec.Reason)
+				c.notifyToastLocked(now, ToastLevelWarn, "Watchdog 重复工具调用确认", dec.Reason)
 				return ipc.Reply{
 					OK:       true,
 					Decision: ipc.DecisionForceAsk,
 					Reason:   dec.Reason,
 				}
 			case BehaviorWarn:
-				c.notifier.NotifyToast(ToastLevelWarn, "Watchdog 工具调用预警", dec.Reason)
+				c.notifyToastLocked(now, ToastLevelWarn, "Watchdog 工具调用预警", dec.Reason)
 			}
 		}
 	}
@@ -488,6 +498,9 @@ func (c *Coordinator) handleStopLocked(convID string, hookErr any, now time.Time
 	if convID != "" {
 		_, wasInFlight := c.inFlight[convID]
 		delete(c.inFlight, convID)
+		if len(c.inFlight) == 0 {
+			c.inFlightWakeGraceDeadline = time.Time{}
+		}
 		c.behavior.OnInvocationStop(convID, now)
 
 		if errText := formatHookError(hookErr); errText != "" && !strings.HasPrefix(errText, "[Watchdog") {
@@ -506,7 +519,12 @@ func (c *Coordinator) HandleProbeReport(rep ipc.ProbeReport) {
 	defer c.mu.Unlock()
 
 	now := normalizeTime(c.nowFn())
+	c.probeGen++
 	c.lastTrayProbeAt = now
+	c.lastTrayProbeWasActive = len(c.inFlight) > 0 ||
+		c.breaker.State() == state.StateDegraded ||
+		(!c.lastActivityAt.IsZero() && now.Sub(c.lastActivityAt) <= activeCoolDownWindow)
+	c.inFlightWakeGraceDeadline = time.Time{}
 	c.lastProbeAt = now
 	c.recordProbeResultLocked(now, rep.Reachable, rep.ErrorSummary)
 }
@@ -566,7 +584,12 @@ func (c *Coordinator) HandleControl(msg ipc.Message) ipc.Reply {
 	switch msg.Op {
 	case ipc.OpStatus:
 		st := c.buildStateLocked(now)
-		return ipc.Reply{OK: true, State: &st}
+		return ipc.Reply{
+			OK:            true,
+			State:         &st,
+			Alerts:        c.alertsSinceLocked(msg.SinceAlertID),
+			LatestAlertID: c.nextAlertID,
+		}
 
 	case ipc.OpTrip:
 		return c.handleManualTripLocked(msg.Reason, now)
@@ -600,10 +623,14 @@ func (c *Coordinator) handleManualTripLocked(reason string, now time.Time) ipc.R
 			Faults:    snap.RecentFaults,
 		}
 		c.onTrippedLocked(tr, now)
-	} else if !c.wfp.Active() {
-		if killed, err := c.engageWFPLocked(now); err == nil {
-			c.saveStateLocked(now)
-			c.updateIncidentActionsLocked(true, killed)
+	} else {
+		c.pendingStage2 = false
+		c.stage2Deadline = time.Time{}
+		if !c.wfp.Active() {
+			if killed, err := c.engageWFPLocked(now); err == nil {
+				c.saveStateLocked(now)
+				c.updateIncidentActionsLocked(true, killed)
+			}
 		}
 	}
 
@@ -669,7 +696,7 @@ func (c *Coordinator) handleManualUnlockLocked(actorRaw string, now time.Time) i
 
 	c.saveStateLocked(now)
 	c.appendLogLocked(now, "AUDIT", fmt.Sprintf("UNLOCK actor=%q previous_trip_id=%q", actor, prevSnap.TripID))
-	c.notifier.NotifyToast(ToastLevelInfo, "Watchdog 已解锁", "Watchdog 已手动解锁，可重新在 Antigravity 中发起任务")
+	c.notifyToastLocked(now, ToastLevelInfo, "Watchdog 已解锁", "Watchdog 已手动解锁，可重新在 Antigravity 中发起任务")
 
 	st := c.buildStateLocked(now)
 	return ipc.Reply{OK: true, State: &st}
@@ -685,7 +712,7 @@ func (c *Coordinator) handleResumeConversationLocked(convIDRaw string, grantExtr
 	delete(c.paused, convID)
 	c.saveStateLocked(now)
 	c.appendLogLocked(now, "AUDIT", fmt.Sprintf("RESUME_CONVERSATION conv_id=%q grant_extra=%v", convID, grantExtra))
-	c.notifier.NotifyToast(ToastLevelInfo, "Watchdog 已恢复会话", fmt.Sprintf("会话 %s 已解除暂停（追加预算：%v）", convID, grantExtra))
+	c.notifyToastLocked(now, ToastLevelInfo, "Watchdog 已恢复会话", fmt.Sprintf("会话 %s 已解除暂停（追加预算：%v）", convID, grantExtra))
 
 	st := c.buildStateLocked(now)
 	return ipc.Reply{OK: true, State: &st}
@@ -844,6 +871,9 @@ func (c *Coordinator) reclaimExpiredInFlightLocked(now time.Time) {
 		}
 	}
 	if reclaimed {
+		if len(c.inFlight) == 0 {
+			c.inFlightWakeGraceDeadline = time.Time{}
+		}
 		c.saveStateLocked(now)
 	}
 }
@@ -868,9 +898,12 @@ func (c *Coordinator) handleBehaviorDecisionLocked(convID string, dec BehaviorDe
 	switch dec.Action {
 	case BehaviorPause:
 		delete(c.inFlight, convID)
+		if len(c.inFlight) == 0 {
+			c.inFlightWakeGraceDeadline = time.Time{}
+		}
 		c.pauseConversationLocked(convID, dec.Reason, now)
 	case BehaviorWarn:
-		c.notifier.NotifyToast(ToastLevelWarn, "Watchdog 行为护栏预警", fmt.Sprintf("会话 %s：%s", convID, dec.Reason))
+		c.notifyToastLocked(now, ToastLevelWarn, "Watchdog 行为护栏预警", fmt.Sprintf("会话 %s：%s", convID, dec.Reason))
 	}
 }
 
@@ -881,7 +914,7 @@ func (c *Coordinator) pauseConversationLocked(convID, reason string, now time.Ti
 	}
 	c.saveStateLocked(now)
 	c.appendLogLocked(now, "WARN", fmt.Sprintf("PAUSED conversation %q: %s", convID, reason))
-	c.notifier.NotifyToast(ToastLevelWarn, "Watchdog 单任务保护暂停", fmt.Sprintf("会话 %s 已暂停：%s", convID, reason))
+	c.notifyToastLocked(now, ToastLevelWarn, "Watchdog 单任务保护暂停", fmt.Sprintf("会话 %s 已暂停：%s", convID, reason))
 }
 
 func (c *Coordinator) tickProcNetLocked(now time.Time) {
@@ -982,6 +1015,25 @@ func (c *Coordinator) tickProcNetLocked(now time.Time) {
 	c.handleBreakerTransitionLocked(tr, now)
 }
 
+func (c *Coordinator) trayWakeGraceDuration() time.Duration {
+	activeInterval := time.Duration(c.cfg.Probe.ActiveIntervalSec) * time.Second
+	if activeInterval <= 0 {
+		activeInterval = defaultProbeActiveInterval
+	}
+	timeout := time.Duration(c.cfg.Probe.TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = defaultProbeTimeout
+	}
+	grace := 4*time.Second + activeInterval
+	if minWithTimeout := 4*time.Second + timeout; minWithTimeout > grace {
+		grace = minWithTimeout
+	}
+	if grace < 10*time.Second {
+		grace = 10 * time.Second
+	}
+	return grace
+}
+
 func (c *Coordinator) prepareFallbackProbeLocked(now time.Time) (ProbeRunner, time.Duration, uint64, bool) {
 	if c.probeRunner == nil || c.probeInFlight || c.breaker.State() == state.StateTripped {
 		return nil, 0, 0, false
@@ -996,16 +1048,35 @@ func (c *Coordinator) prepareFallbackProbeLocked(now time.Time) (ProbeRunner, ti
 		idleInterval = defaultProbeIdleInterval
 	}
 
-	staleThreshold := 2 * activeInterval
-	if staleThreshold < minTrayStaleThreshold {
-		staleThreshold = minTrayStaleThreshold
+	activeStaleThreshold := 2 * activeInterval
+	if activeStaleThreshold < minTrayStaleThreshold {
+		activeStaleThreshold = minTrayStaleThreshold
 	}
-	trayStale := c.lastTrayProbeAt.IsZero() || now.Sub(c.lastTrayProbeAt) > staleThreshold
+	idleStaleThreshold := idleInterval + activeInterval
+	if idleStaleThreshold < activeStaleThreshold {
+		idleStaleThreshold = activeStaleThreshold
+	}
+
+	isActive := len(c.inFlight) > 0 ||
+		c.breaker.State() == state.StateDegraded ||
+		(!c.lastActivityAt.IsZero() && now.Sub(c.lastActivityAt) <= activeCoolDownWindow)
+
+	trayStale := false
+	if c.lastTrayProbeAt.IsZero() {
+		trayStale = true
+	} else if !c.inFlightWakeGraceDeadline.IsZero() && now.Before(c.inFlightWakeGraceDeadline) {
+		trayStale = false
+	} else {
+		staleThreshold := idleStaleThreshold
+		if c.lastTrayProbeWasActive || len(c.inFlight) > 0 || c.breaker.State() == state.StateDegraded {
+			staleThreshold = activeStaleThreshold
+		}
+		trayStale = now.Sub(c.lastTrayProbeAt) > staleThreshold
+	}
 	if !trayStale {
 		return nil, 0, 0, false
 	}
 
-	isActive := len(c.inFlight) > 0 || (!c.lastActivityAt.IsZero() && now.Sub(c.lastActivityAt) <= activeCoolDownWindow)
 	interval := idleInterval
 	if isActive {
 		interval = activeInterval
@@ -1030,16 +1101,19 @@ func (c *Coordinator) handleBreakerTransitionLocked(tr BreakerTransition, now ti
 		case state.StateTripped:
 			c.onTrippedLocked(tr, now)
 		case state.StateDegraded:
+			if !c.lastTrayProbeAt.IsZero() && !c.lastTrayProbeWasActive && c.inFlightWakeGraceDeadline.IsZero() {
+				c.inFlightWakeGraceDeadline = now.Add(c.trayWakeGraceDuration())
+			}
 			c.saveStateLocked(now)
 			c.appendLogLocked(now, "WARN", fmt.Sprintf("DEGRADED: %s", tr.Reason))
-			c.notifier.NotifyToast(ToastLevelWarn, "Watchdog 网络波动预警", fmt.Sprintf("检测到网络异常，进入观察期：%s", tr.Reason))
+			c.notifyToastLocked(now, ToastLevelWarn, "Watchdog 网络波动预警", fmt.Sprintf("检测到网络异常，进入观察期：%s", tr.Reason))
 		case state.StateNormal:
 			c.probeFailCount = 0
 			c.probeErrors = nil
 			c.resetStallFaultFlagsLocked()
 			c.saveStateLocked(now)
 			c.appendLogLocked(now, "INFO", "HEALED back to NORMAL")
-			c.notifier.NotifyToast(ToastLevelInfo, "Watchdog 网络恢复", "网络观察期结束，已自动恢复 NORMAL 状态")
+			c.notifyToastLocked(now, ToastLevelInfo, "Watchdog 网络恢复", "网络观察期结束，已自动恢复 NORMAL 状态")
 		}
 		return
 	}
@@ -1056,6 +1130,7 @@ func (c *Coordinator) resetStallFaultFlagsLocked() {
 }
 
 func (c *Coordinator) onTrippedLocked(tr BreakerTransition, now time.Time) {
+	c.inFlightWakeGraceDeadline = time.Time{}
 	c.saveStateLocked(now)
 
 	inc := c.buildIncidentLocked(tr, now)
@@ -1067,7 +1142,8 @@ func (c *Coordinator) onTrippedLocked(tr BreakerTransition, now time.Time) {
 	}
 
 	c.appendLogLocked(now, "ERROR", fmt.Sprintf("TRIPPED id=%s category=%s reason=%q", tr.TripID, tr.Category, tr.Reason))
-	c.notifier.NotifyToast(
+	c.notifyToastLocked(
+		now,
 		ToastLevelCritical,
 		fmt.Sprintf("Watchdog 已全局熔断 [%s]", tr.Category),
 		fmt.Sprintf("Trip ID: %s | 原因：%s", tr.TripID, tr.Reason),
@@ -1210,12 +1286,28 @@ func (c *Coordinator) buildIncidentLocked(tr BreakerTransition, now time.Time) s
 
 func (c *Coordinator) updateIncidentActionsLocked(wfpEnabled bool, killedTCP int) {
 	if c.lastIncident == nil {
+		if c.lastIncidentPath == "" {
+			c.lastIncidentPath = findIncidentPath(c.incidentsDir, c.breaker.Snapshot().TripID)
+		}
+		if c.lastIncidentPath != "" {
+			if loaded, err := state.LoadIncident(c.lastIncidentPath); err == nil {
+				c.lastIncident = &loaded
+			}
+		}
+	}
+	if c.lastIncident == nil {
 		return
 	}
 	updated := *c.lastIncident
 	updated.ActionsTaken.Stage1HookLatched = true
 	updated.ActionsTaken.Stage2WFPEnabled = wfpEnabled
 	updated.ActionsTaken.DisconnectedTCPCount = killedTCP
+	if c.lastIncidentPath != "" {
+		if err := state.SaveIncidentAtomic(c.lastIncidentPath, updated); err == nil {
+			c.lastIncident = &updated
+		}
+		return
+	}
 	if path, err := state.WriteIncident(c.incidentsDir, updated); err == nil {
 		c.lastIncidentPath = path
 		c.lastIncident = &updated
@@ -1297,6 +1389,35 @@ func (c *Coordinator) pausedTerminateReply(reason string) ipc.Reply {
 		Reason:      reason,
 		UserMessage: fmt.Sprintf("[Watchdog 单任务保护暂停] 原因：%s。该会话已暂停，请在系统托盘确认后解除暂停或追加预算。", reason),
 	}
+}
+
+func (c *Coordinator) notifyToastLocked(now time.Time, level, title, body string) {
+	c.nextAlertID++
+	alert := ipc.ToastAlert{
+		ID:        c.nextAlertID,
+		Level:     level,
+		Title:     title,
+		Body:      body,
+		CreatedAt: normalizeTime(now).UTC().Format(time.RFC3339),
+	}
+	if len(c.alertRing) >= maxAlertRingSize {
+		c.alertRing = append(c.alertRing[:0], c.alertRing[1:]...)
+	}
+	c.alertRing = append(c.alertRing, alert)
+	c.notifier.NotifyToast(level, title, body)
+}
+
+func (c *Coordinator) alertsSinceLocked(sinceID uint64) []ipc.ToastAlert {
+	if sinceID >= c.nextAlertID || len(c.alertRing) == 0 {
+		return nil
+	}
+	var out []ipc.ToastAlert
+	for _, a := range c.alertRing {
+		if a.ID > sinceID {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func (c *Coordinator) appendLogLocked(now time.Time, level, msg string) {

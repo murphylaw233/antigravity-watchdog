@@ -63,6 +63,15 @@ type ProbeReport struct {
 	Source       string `json:"source,omitempty"`
 }
 
+// ToastAlert represents a coordinator notification event relayed to the user-session tray.
+type ToastAlert struct {
+	ID        uint64 `json:"id"`
+	Level     string `json:"level"`
+	Title     string `json:"title"`
+	Body      string `json:"body"`
+	CreatedAt string `json:"created_at"`
+}
+
 // Message is the single-line JSON request envelope sent over the named pipe.
 type Message struct {
 	Op               string       `json:"op"`
@@ -71,17 +80,20 @@ type Message struct {
 	Reason           string       `json:"reason,omitempty"`
 	ConversationID   string       `json:"conversation_id,omitempty"`
 	GrantExtraBudget bool         `json:"grant_extra_budget,omitempty"`
+	SinceAlertID     uint64       `json:"since_alert_id,omitempty"`
 }
 
 // Reply is the single-line JSON response envelope returned by the named pipe server.
 type Reply struct {
-	OK          bool         `json:"ok"`
-	Decision    string       `json:"decision,omitempty"`
-	Reason      string       `json:"reason,omitempty"`
-	UserMessage string       `json:"user_message,omitempty"`
-	State       *state.State `json:"state,omitempty"`
-	Error       string       `json:"error,omitempty"`
-	TripID      string       `json:"trip_id,omitempty"`
+	OK            bool         `json:"ok"`
+	Decision      string       `json:"decision,omitempty"`
+	Reason        string       `json:"reason,omitempty"`
+	UserMessage   string       `json:"user_message,omitempty"`
+	State         *state.State `json:"state,omitempty"`
+	Error         string       `json:"error,omitempty"`
+	TripID        string       `json:"trip_id,omitempty"`
+	Alerts        []ToastAlert `json:"alerts,omitempty"`
+	LatestAlertID uint64       `json:"latest_alert_id,omitempty"`
 }
 
 // BuildPipeSDDL constructs a protected DACL granting Generic All to SYSTEM,

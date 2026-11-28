@@ -35,7 +35,7 @@ type toolDecisionResponse struct {
 // Any internal/parse failure when state is not TRIPPED fails open with "{}".
 // PreToolUse never emits "allow" so Antigravity's native permission boundary is preserved.
 func Process(stdin []byte, statePath, pipeName string, timeout time.Duration) []byte {
-	trimmed := bytes.TrimSpace(stdin)
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(stdin, []byte{0xEF, 0xBB, 0xBF}))
 	if len(trimmed) == 0 {
 		return emptyJSON
 	}

@@ -635,3 +635,93 @@ func testPipeSDDLForCurrentProcess(t *testing.T, userSID string) string {
 	}
 	return sddl + "(A;;GA;;;" + info.TokenAppContainer.String() + ")S:(ML;;NW;;;LW)"
 }
+
+func TestServiceTrayModeRelaysBehaviorAlertsOverOpStatus(t *testing.T) {
+	dataDir := t.TempDir()
+	userSID := currentUserSIDForTest(t)
+	cfg := config.Default(t.TempDir(), userSID)
+	cfg.AntigravityServerExeName = "nonexistent-test-language-server.exe"
+	cfg.Probe.Endpoints = nil
+
+	coord, err := engine.NewCoordinator(cfg, dataDir, engine.CoordinatorDeps{
+		WFP:      &noopTestWFP{},
+		ProcNet:  noopTestProcNet{},
+		Notifier: newServiceLogNotifier(dataDir),
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	defer func() {
+		_ = coord.Close()
+	}()
+
+	pipeName := fmt.Sprintf(`\\.\pipe\ag-watchdog-tray-alerts-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	ln, err := ipc.ListenOn(pipeName, testPipeSDDLForCurrentProcess(t, userSID), coord.HandleIPC)
+	if err != nil {
+		t.Fatalf("ListenOn: %v", err)
+	}
+	defer ln.Close()
+
+	// Tray in service + tray mode (directControl == nil).
+	sink := newTrayToastSink(nil)
+	tr := &trayRuntime{
+		opts: trayOptions{
+			cfg:      cfg,
+			dataDir:  dataDir,
+			pipeName: pipeName,
+		},
+		nowFn:         func() time.Time { return time.Now().UTC() },
+		currentState:  state.Default(),
+		prevPausedIDs: make(map[string]struct{}),
+		toastSink:     sink,
+		probeWakeCh:   make(chan struct{}, 1),
+		stopCh:        make(chan struct{}),
+	}
+
+	// First status poll initializes alert cursor without replaying pre-connect alerts.
+	tr.refreshStatusOnce(true)
+	if initial := sink.drain(); len(initial) != 0 {
+		t.Fatalf("expected 0 toasts on initial NORMAL sync, got %+v", initial)
+	}
+
+	// Trigger Domain C BehaviorWarn (repeat_tool 3x) and BehaviorForceAsk (5x).
+	coord.HandleHookEvent(ipc.Message{
+		Op:   ipc.OpHookEvent,
+		Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-tray-alerts"},
+	})
+	for i := 1; i <= 5; i++ {
+		coord.HandleHookEvent(ipc.Message{
+			Op: ipc.OpHookEvent,
+			Hook: &ipc.HookPayload{
+				HookEventName:  "PreToolUse",
+				ConversationID: "conv-tray-alerts",
+				ToolCall:       &ipc.ToolCall{Name: "read_file", Args: map[string]any{"path": "a.go"}},
+			},
+		})
+	}
+
+	tr.refreshStatusOnce(true)
+	gotAlerts := sink.drain()
+	if len(gotAlerts) != 3 {
+		t.Fatalf("expected 3 relayed Domain C toasts (2x BehaviorWarn + 1x BehaviorForceAsk), got %+v", gotAlerts)
+	}
+	if gotAlerts[0].title != "Watchdog 工具调用预警" || gotAlerts[2].title != "Watchdog 重复工具调用确认" {
+		t.Fatalf("unexpected relayed toast titles: %+v", gotAlerts)
+	}
+
+	// Repeated poll without new alerts must not replay.
+	tr.refreshStatusOnce(true)
+	if dup := sink.drain(); len(dup) != 0 {
+		t.Fatalf("expected 0 duplicate toasts on repeat poll, got %+v", dup)
+	}
+
+	// State transition (OpTrip) must show exactly 1 TRIPPED toast (never duplicated with state-diff fallback).
+	if rep := coord.HandleControl(ipc.Message{Op: ipc.OpTrip, Reason: "manual stop"}); !rep.OK {
+		t.Fatalf("OpTrip failed: %+v", rep)
+	}
+	tr.refreshStatusOnce(true)
+	tripToasts := sink.drain()
+	if len(tripToasts) != 1 || !strings.Contains(tripToasts[0].title, "已全局熔断") {
+		t.Fatalf("expected exactly 1 TRIPPED toast (no state-diff duplicate), got %+v", tripToasts)
+	}
+}

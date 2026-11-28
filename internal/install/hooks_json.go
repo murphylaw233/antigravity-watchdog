@@ -118,7 +118,8 @@ func RemoveHooksFile(path string) error {
 	if err != nil {
 		return fmt.Errorf("read hooks.json %q: %w", path, err)
 	}
-	if len(bytes.TrimSpace(existing)) == 0 {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(existing, []byte{0xEF, 0xBB, 0xBF}))
+	if len(trimmed) == 0 {
 		return nil
 	}
 	updated, err := RemoveHooksJSON(existing)
@@ -137,11 +138,12 @@ func quoteHookCommand(hookExePath string) (string, error) {
 }
 
 func parseHooksObject(existing []byte) (map[string]json.RawMessage, error) {
-	if len(bytes.TrimSpace(existing)) == 0 {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(existing, []byte{0xEF, 0xBB, 0xBF}))
+	if len(trimmed) == 0 {
 		return make(map[string]json.RawMessage), nil
 	}
 	var root map[string]json.RawMessage
-	if err := json.Unmarshal(existing, &root); err != nil {
+	if err := json.Unmarshal(trimmed, &root); err != nil {
 		return nil, fmt.Errorf("parse hooks.json: %w", err)
 	}
 	if root == nil {

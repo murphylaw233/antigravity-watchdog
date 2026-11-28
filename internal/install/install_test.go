@@ -680,3 +680,122 @@ func TestUnregisterTrayScheduledTaskErrors(t *testing.T) {
 	}
 }
 
+func TestHooksJSONWithUTF8BOM(t *testing.T) {
+	t.Parallel()
+
+	hookExe := `C:\Program Files\AntigravityWatchdog\ag-hook.exe`
+	bom := []byte{0xEF, 0xBB, 0xBF}
+	existing := append(bom, []byte(`{"other-plugin":{"enabled":true}}`)...)
+
+	merged, err := MergeHooksJSON(existing, hookExe)
+	if err != nil {
+		t.Fatalf("MergeHooksJSON with BOM failed: %v", err)
+	}
+	var mergedMap map[string]any
+	if err := json.Unmarshal(merged, &mergedMap); err != nil {
+		t.Fatalf("unmarshal merged: %v", err)
+	}
+	if _, ok := mergedMap["antigravity-watchdog"]; !ok {
+		t.Fatal("antigravity-watchdog missing after BOM merge")
+	}
+	if _, ok := mergedMap["other-plugin"]; !ok {
+		t.Fatal("other-plugin missing after BOM merge")
+	}
+
+	removed, err := RemoveHooksJSON(append([]byte{0xEF, 0xBB, 0xBF}, merged...))
+	if err != nil {
+		t.Fatalf("RemoveHooksJSON with BOM failed: %v", err)
+	}
+	var removedMap map[string]any
+	if err := json.Unmarshal(removed, &removedMap); err != nil {
+		t.Fatalf("unmarshal removed: %v", err)
+	}
+	if _, ok := removedMap["antigravity-watchdog"]; ok {
+		t.Fatal("antigravity-watchdog still present after BOM remove")
+	}
+	if _, ok := removedMap["other-plugin"]; !ok {
+		t.Fatal("other-plugin missing after BOM remove")
+	}
+
+	// File containing only UTF-8 BOM + whitespace must treat as empty cleanly.
+	bomOnlyPath := filepath.Join(t.TempDir(), "hooks.json")
+	if err := os.WriteFile(bomOnlyPath, []byte{0xEF, 0xBB, 0xBF, ' ', '\n'}, 0o644); err != nil {
+		t.Fatalf("WriteFile bom-only: %v", err)
+	}
+	if err := RemoveHooksFile(bomOnlyPath); err != nil {
+		t.Fatalf("RemoveHooksFile bom-only failed: %v", err)
+	}
+	if err := MergeHooksFile(bomOnlyPath, hookExe); err != nil {
+		t.Fatalf("MergeHooksFile bom-only failed: %v", err)
+	}
+}
+
+func TestUninstallCleansHooksViaConfigFallback(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	profileDir := filepath.Join(tmp, "userA")
+	geminiConfigDir := filepath.Join(profileDir, ".gemini", "config")
+	if err := os.MkdirAll(geminiConfigDir, 0o755); err != nil {
+		t.Fatalf("mkdir gemini config: %v", err)
+	}
+	hooksPath := filepath.Join(geminiConfigDir, "hooks.json")
+	if err := os.WriteFile(hooksPath, []byte(`{"other-plugin":{"enabled":true}}`), 0o644); err != nil {
+		t.Fatalf("write initial hooks.json: %v", err)
+	}
+
+	dataDir := filepath.Join(tmp, "ProgramData", "AntigravityWatchdog")
+	installDir := filepath.Join(tmp, "Program Files", "AntigravityWatchdog")
+	const testSID = "S-1-5-21-100-200-300-1001"
+
+	deps := installDeps{
+		resolveTargetUser: ResolveTargetUser,
+		applyACLs: func(dir, sid string) error {
+			return os.MkdirAll(dir, 0o755)
+		},
+		registerService: func(string, string, mgr.Config, bool, ...string) error { return nil },
+		unregisterService: func(string) error { return nil },
+		registerTrayTask: func(string, string, string) error { return nil },
+		unregisterTrayTask: func(string) error { return nil },
+	}
+
+	if err := installWithDeps(InstallOptions{
+		InstallDir:  installDir,
+		DataDir:     dataDir,
+		UserProfile: profileDir,
+		UserSID:     testSID,
+	}, deps); err != nil {
+		t.Fatalf("installWithDeps failed: %v", err)
+	}
+
+	// Simulate uninstall run from a different admin account lacking .gemini where ResolveTargetUser fails.
+	deps.resolveTargetUser = func(string, string) (string, string, error) {
+		return "", "", errors.New("admin account has no .gemini")
+	}
+	if err := uninstallWithDeps(UninstallOptions{
+		InstallDir: installDir,
+		DataDir:    dataDir,
+		RemoveData: true,
+	}, deps); err != nil {
+		t.Fatalf("uninstallWithDeps fallback failed: %v", err)
+	}
+
+	rawHooks, err := os.ReadFile(hooksPath)
+	if err != nil {
+		t.Fatalf("read hooks.json after fallback uninstall: %v", err)
+	}
+	var hooksMap map[string]any
+	if err := json.Unmarshal(rawHooks, &hooksMap); err != nil {
+		t.Fatalf("unmarshal hooks.json: %v", err)
+	}
+	if _, ok := hooksMap["antigravity-watchdog"]; ok {
+		t.Fatal("antigravity-watchdog was NOT removed via config.json fallback")
+	}
+	if _, ok := hooksMap["other-plugin"]; !ok {
+		t.Fatal("other-plugin lost during fallback uninstall")
+	}
+	if _, statErr := os.Stat(dataDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected DataDir removed with RemoveData=true, stat err=%v", statErr)
+	}
+}
+

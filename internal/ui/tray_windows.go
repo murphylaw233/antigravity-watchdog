@@ -819,6 +819,8 @@ type trayRuntime struct {
 	todayTokens       int64
 	lastTokenEstimate time.Time
 	hasStatusInit     bool
+	hasAlertCursor    bool
+	lastSeenAlertID   uint64
 	prevGlobalState   state.GlobalState
 	prevTripID        string
 	prevPausedIDs     map[string]struct{}
@@ -1130,13 +1132,60 @@ func (tr *trayRuntime) callIPC(msg ipc.Message, timeout time.Duration) (ipc.Repl
 }
 
 func (tr *trayRuntime) refreshStatusOnce(emitTransitionToasts bool) bool {
-	st, ok := tr.fetchState()
+	sinceAlertID := ^uint64(0)
+	if emitTransitionToasts {
+		tr.mu.Lock()
+		if tr.hasAlertCursor {
+			sinceAlertID = tr.lastSeenAlertID
+		}
+		tr.mu.Unlock()
+	}
+
+	st, alerts, latestAlertID, fromIPC, ok := tr.fetchStatus(sinceAlertID)
 	if !ok {
 		return false
 	}
 
-	changed, toasts := tr.applyStateObservation(st, emitTransitionToasts)
-	for _, t := range toasts {
+	var pendingAlerts []ipc.ToastAlert
+	emitStateDiffToasts := emitTransitionToasts
+
+	if emitTransitionToasts && fromIPC {
+		tr.mu.Lock()
+		if !tr.hasAlertCursor {
+			tr.hasAlertCursor = true
+			tr.lastSeenAlertID = latestAlertID
+		} else {
+			if latestAlertID < tr.lastSeenAlertID && sinceAlertID > 0 {
+				tr.lastSeenAlertID = 0
+				tr.mu.Unlock()
+				if latestAlertID > 0 {
+					if st2, alerts2, latest2, fromIPC2, ok2 := tr.fetchStatus(0); ok2 && fromIPC2 {
+						st = st2
+						alerts = alerts2
+						latestAlertID = latest2
+					}
+				}
+				tr.mu.Lock()
+			}
+			for _, a := range alerts {
+				if a.ID > tr.lastSeenAlertID {
+					pendingAlerts = append(pendingAlerts, a)
+					tr.lastSeenAlertID = a.ID
+				}
+			}
+			if latestAlertID > tr.lastSeenAlertID {
+				tr.lastSeenAlertID = latestAlertID
+			}
+			emitStateDiffToasts = false
+		}
+		tr.mu.Unlock()
+	}
+
+	changed, transitionToasts := tr.applyStateObservation(st, emitStateDiffToasts)
+	for _, a := range pendingAlerts {
+		tr.toastSink.NotifyToast(a.Level, a.Title, a.Body)
+	}
+	for _, t := range transitionToasts {
 		tr.toastSink.NotifyToast(t.level, t.title, t.body)
 	}
 	return changed
@@ -1335,17 +1384,20 @@ func (tr *trayRuntime) detectTransitionToastsLocked(st state.State) []toastMessa
 	return out
 }
 
-func (tr *trayRuntime) fetchState() (state.State, bool) {
-	reply, err := tr.callIPC(ipc.Message{Op: ipc.OpStatus}, trayStatusCallTimeout)
+func (tr *trayRuntime) fetchStatus(sinceAlertID uint64) (state.State, []ipc.ToastAlert, uint64, bool, bool) {
+	reply, err := tr.callIPC(ipc.Message{
+		Op:           ipc.OpStatus,
+		SinceAlertID: sinceAlertID,
+	}, trayStatusCallTimeout)
 	if err == nil && reply.OK && reply.State != nil {
-		return *reply.State, true
+		return *reply.State, reply.Alerts, reply.LatestAlertID, true, true
 	}
 
 	statePath := filepath.Join(tr.opts.dataDir, "state.json")
 	if st, loadErr := state.Load(statePath); loadErr == nil {
-		return st, true
+		return st, nil, 0, false, true
 	}
-	return state.State{}, false
+	return state.State{}, nil, 0, false, false
 }
 
 func (tr *trayRuntime) snapshotMenuModel() TrayMenuModel {
