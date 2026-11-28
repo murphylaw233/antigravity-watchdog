@@ -109,13 +109,17 @@ func ClassifyLine(convID string, rawLine []byte) (ParsedEvent, error) {
 		RawType:         rec.Type,
 	}
 
+	hasMalformedCall := malformedCallRe.MatchString(rec.Error) || malformedCallRe.MatchString(rec.Content)
+
 	switch {
 	case rec.Source == "SYSTEM_SDK" && strings.HasPrefix(rec.Error, "[Watchdog"):
 		ev.Kind = KindIgnoreSelf
 
+	case rec.Source == "MODEL" && rec.Type == "PLANNER_RESPONSE" && rec.Status == "DONE":
+		ev.Kind = KindSuccessTurn
+
 	case (rec.Source == "MODEL" && rec.Type == "GENERIC" && rec.Status == "ERROR") ||
-		malformedCallRe.MatchString(rec.Error) ||
-		malformedCallRe.MatchString(rec.Content):
+		(hasMalformedCall && rec.Type != "USER_INPUT"):
 		ev.Kind = KindNonNetworkExcluded
 		if ev.ErrorText == "" {
 			ev.ErrorText = rec.Content
@@ -137,9 +141,6 @@ func ClassifyLine(convID string, rawLine []byte) (ParsedEvent, error) {
 		default:
 			ev.Kind = KindOther
 		}
-
-	case rec.Source == "MODEL" && rec.Type == "PLANNER_RESPONSE" && rec.Status == "DONE":
-		ev.Kind = KindSuccessTurn
 	}
 
 	return ev, nil
