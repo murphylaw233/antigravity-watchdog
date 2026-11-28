@@ -4,6 +4,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 try {
     $env:CGO_ENABLED = "0"
+    $env:GOPROXY = "off"
     $env:GOOS = "windows"
     $env:GOARCH = "amd64"
     if (-not $env:GOCACHE) {
@@ -15,18 +16,24 @@ try {
         $goExe = "go"
     }
 
-    & $goExe build -mod=mod ./...
+    & $goExe build -mod=readonly ./...
+    if ($LASTEXITCODE -ne 0) {
+        throw "go build failed with exit code $LASTEXITCODE"
+    }
 
     $binDir = Join-Path $repoRoot "bin"
     if (-not (Test-Path $binDir)) {
         New-Item -ItemType Directory -Path $binDir | Out-Null
     }
 
-    if (Test-Path (Join-Path $repoRoot "cmd\ag-watchdog")) {
-        & $goExe build -mod=mod -o (Join-Path $binDir "ag-watchdog.exe") .\cmd\ag-watchdog
+    & $goExe build -mod=readonly -o (Join-Path $binDir "ag-watchdog.exe") .\cmd\ag-watchdog
+    if ($LASTEXITCODE -ne 0) {
+        throw "go build failed with exit code $LASTEXITCODE"
     }
-    if (Test-Path (Join-Path $repoRoot "cmd\ag-hook")) {
-        & $goExe build -mod=mod -o (Join-Path $binDir "ag-hook.exe") .\cmd\ag-hook
+
+    & $goExe build -mod=readonly -o (Join-Path $binDir "ag-hook.exe") .\cmd\ag-hook
+    if ($LASTEXITCODE -ne 0) {
+        throw "go build failed with exit code $LASTEXITCODE"
     }
 }
 finally {

@@ -1,0 +1,419 @@
+//go:build windows
+
+package ui
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/murph/antigravity-watchdog/internal/config"
+	"github.com/murph/antigravity-watchdog/internal/engine"
+	"github.com/murph/antigravity-watchdog/internal/ipc"
+	"github.com/murph/antigravity-watchdog/internal/procnet"
+	"github.com/murph/antigravity-watchdog/internal/state"
+	"github.com/murph/antigravity-watchdog/internal/wfp"
+	"golang.org/x/sys/windows"
+)
+
+func TestBuildTrayMenuModelAllStates(t *testing.T) {
+	t.Run("normal_unknown_probe", func(t *testing.T) {
+		st := state.Default()
+		model := BuildTrayMenuModel(st, false, false, time.Time{}, "")
+
+		if model.State != state.StateNormal || model.IconColor != "green" {
+			t.Fatalf("got state=%q color=%q, want NORMAL/green", model.State, model.IconColor)
+		}
+		if !strings.Contains(model.SummaryLine1, "状态: 正常") {
+			t.Fatalf("unexpected SummaryLine1: %q", model.SummaryLine1)
+		}
+		if model.SummaryLine2 != "在途拦截: 未触发 | WFP 闸门: 关闭" {
+			t.Fatalf("unexpected SummaryLine2: %q", model.SummaryLine2)
+		}
+		if model.ProbeLine != "网络探针: 未知 (上次成功: 无)" {
+			t.Fatalf("unexpected ProbeLine: %q", model.ProbeLine)
+		}
+		if model.PausedCount != 0 {
+			t.Fatalf("PausedCount = %d, want 0", model.PausedCount)
+		}
+
+		subItem := findMenuItem(t, model.Items, TrayItemSubmenu)
+		if subItem.Enabled || len(subItem.Children) != 0 {
+			t.Fatalf("expected disabled empty submenu, got %+v", subItem)
+		}
+		incItem := findMenuItemByID(t, model.Items, cmdIDOpenIncident)
+		if incItem.Enabled {
+			t.Fatalf("expected open incident item disabled when LatestIncident is empty")
+		}
+	})
+
+	t.Run("degraded_reachable_probe", func(t *testing.T) {
+		st := state.Default()
+		st.GlobalState = state.StateDegraded
+		st.InFlightConversations["conv-1"] = state.InFlightConversation{
+			StartedAt: "2026-11-28T10:00:00Z",
+		}
+		lastOK := time.Date(2026, 11, 28, 14, 22, 10, 0, time.Local)
+		model := BuildTrayMenuModel(st, true, true, lastOK, "")
+
+		if model.State != state.StateDegraded || model.IconColor != "yellow" {
+			t.Fatalf("got state=%q color=%q, want DEGRADED/yellow", model.State, model.IconColor)
+		}
+		if !strings.Contains(model.SummaryLine1, "波动观察中") {
+			t.Fatalf("unexpected SummaryLine1: %q", model.SummaryLine1)
+		}
+		if model.SummaryLine2 != "在途拦截: 观察中 | WFP 闸门: 关闭" {
+			t.Fatalf("unexpected SummaryLine2: %q", model.SummaryLine2)
+		}
+		wantProbe := fmt.Sprintf("网络探针: 可达 (上次成功: %s)", lastOK.Local().Format("15:04:05"))
+		if model.ProbeLine != wantProbe {
+			t.Fatalf("ProbeLine = %q, want %q", model.ProbeLine, wantProbe)
+		}
+	})
+
+	t.Run("tripped_wfp_active_with_paused_and_incident", func(t *testing.T) {
+		st := state.Default()
+		st.GlobalState = state.StateTripped
+		st.WFPGateActive = true
+		st.TripID = "trip-42"
+		st.TripCategory = engine.CategoryNetworkConsecutive
+		st.TripReason = "upstream HTTPS probe failed 3 times"
+		st.PausedConversations["conv-b"] = state.PausedConversation{
+			Reason:   "BUDGET_EXCEEDED",
+			PausedAt: "2026-11-28T14:20:00Z",
+		}
+		st.PausedConversations["conv-a"] = state.PausedConversation{
+			Reason:   "NO_PROGRESS",
+			PausedAt: "2026-11-28T14:21:00Z",
+		}
+
+		lastOK := time.Date(2026, 11, 28, 14, 15, 0, 0, time.Local)
+		incPath := `C:\ProgramData\AntigravityWatchdog\incidents\20261128T142200Z_trip-42.json`
+		model := BuildTrayMenuModel(st, false, true, lastOK, incPath)
+
+		if model.State != state.StateTripped || model.IconColor != "red" {
+			t.Fatalf("got state=%q color=%q, want TRIPPED/red", model.State, model.IconColor)
+		}
+		if !strings.Contains(model.SummaryLine1, "已熔断") || !strings.Contains(model.SummaryLine1, engine.CategoryNetworkConsecutive) {
+			t.Fatalf("unexpected SummaryLine1: %q", model.SummaryLine1)
+		}
+		if model.SummaryLine2 != "在途拦截: 已锁定全部会话 | WFP 闸门: 开启" {
+			t.Fatalf("unexpected SummaryLine2: %q", model.SummaryLine2)
+		}
+		if !strings.HasPrefix(model.ProbeLine, "网络探针: 不可达 (上次成功: ") {
+			t.Fatalf("unexpected ProbeLine: %q", model.ProbeLine)
+		}
+		if model.PausedCount != 2 {
+			t.Fatalf("PausedCount = %d, want 2", model.PausedCount)
+		}
+		if model.PausedConversations[0].ConversationID != "conv-a" || model.PausedConversations[1].ConversationID != "conv-b" {
+			t.Fatalf("paused conversations not deterministically sorted: %+v", model.PausedConversations)
+		}
+
+		subItem := findMenuItem(t, model.Items, TrayItemSubmenu)
+		if !subItem.Enabled || len(subItem.Children) != 2 {
+			t.Fatalf("expected enabled submenu with 2 children, got %+v", subItem)
+		}
+		action, convID := resolveMenuCommand(model, subItem.Children[0].ID)
+		if action != "resume_conversation" || convID != "conv-a" {
+			t.Fatalf("resolveMenuCommand(%d) = (%q, %q), want (resume_conversation, conv-a)", subItem.Children[0].ID, action, convID)
+		}
+
+		incItem := findMenuItemByID(t, model.Items, cmdIDOpenIncident)
+		if !incItem.Enabled {
+			t.Fatal("expected open incident item enabled when LatestIncident is present")
+		}
+	})
+}
+
+func TestFindLatestIncidentFile(t *testing.T) {
+	if got := FindLatestIncidentFile(filepath.Join(t.TempDir(), "missing")); got != "" {
+		t.Fatalf("expected empty result for missing dir, got %q", got)
+	}
+
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "nested.json"), 0o755); err != nil {
+		t.Fatalf("mkdir nested.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ignore.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write ignore.txt: %v", err)
+	}
+
+	oldFile := filepath.Join(dir, "20261128T080000Z_trip-1.json")
+	newFile := filepath.Join(dir, "20261128T090000Z_trip-2.json")
+	if err := os.WriteFile(oldFile, []byte(`{"trip_id":"trip-1"}`), 0o644); err != nil {
+		t.Fatalf("write oldFile: %v", err)
+	}
+	if err := os.WriteFile(newFile, []byte(`{"trip_id":"trip-2"}`), 0o644); err != nil {
+		t.Fatalf("write newFile: %v", err)
+	}
+
+	older := time.Date(2026, 11, 28, 8, 0, 0, 0, time.UTC)
+	newer := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(oldFile, older, older); err != nil {
+		t.Fatalf("chtimes oldFile: %v", err)
+	}
+	if err := os.Chtimes(newFile, newer, newer); err != nil {
+		t.Fatalf("chtimes newFile: %v", err)
+	}
+
+	if got := FindLatestIncidentFile(dir); got != newFile {
+		t.Fatalf("FindLatestIncidentFile = %q, want %q", got, newFile)
+	}
+}
+
+func TestWin32StructSizesAndIconLifecycle(t *testing.T) {
+	if got := unsafe.Sizeof(notifyIconDataW{}); got != 976 {
+		t.Fatalf("sizeof(notifyIconDataW) = %d, want 976", got)
+	}
+	if got := unsafe.Sizeof(wndClassExW{}); got != 80 {
+		t.Fatalf("sizeof(wndClassExW) = %d, want 80", got)
+	}
+	if got := unsafe.Sizeof(winMsg{}); got != 48 {
+		t.Fatalf("sizeof(winMsg) = %d, want 48", got)
+	}
+
+	for _, c := range [][6]uint8{
+		{0x22, 0xC5, 0x5E, 0x15, 0x80, 0x3D},
+		{0xF5, 0x9E, 0x0B, 0xB4, 0x53, 0x09},
+		{0xEF, 0x44, 0x44, 0xB9, 0x1C, 0x1C},
+	} {
+		hIcon, err := createCircleIcon(c[0], c[1], c[2], c[3], c[4], c[5])
+		if err != nil {
+			t.Fatalf("createCircleIcon failed: %v", err)
+		}
+		if hIcon == 0 {
+			t.Fatal("createCircleIcon returned zero handle")
+		}
+		destroyIconHandle(hIcon)
+	}
+}
+
+type noopTestWFP struct {
+	mu     sync.Mutex
+	active bool
+}
+
+var _ wfp.Gate = (*noopTestWFP)(nil)
+
+func (g *noopTestWFP) Engage(string, []uint32) (int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.active = true
+	return 0, nil
+}
+
+func (g *noopTestWFP) RebindPIDs(string, []uint32) (int, error) {
+	return 0, nil
+}
+
+func (g *noopTestWFP) Disengage() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.active = false
+	return nil
+}
+
+func (g *noopTestWFP) Active() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.active
+}
+
+type noopTestProcNet struct{}
+
+func (noopTestProcNet) FindLanguageServer(string) ([]procnet.ServerProcess, error) {
+	return nil, nil
+}
+
+func (noopTestProcNet) ListNonLoopbackTCP4(uint32) ([]procnet.TCPEntry, error) {
+	return nil, nil
+}
+
+func TestStandaloneCoordinatorIPCRoundTrip(t *testing.T) {
+	dataDir := t.TempDir()
+	stInit := state.Default()
+	stInit.PausedConversations["conv-paused-1"] = state.PausedConversation{
+		Reason:   "NO_PROGRESS",
+		PausedAt: "2026-11-28T10:00:00Z",
+	}
+	if err := state.SaveAtomic(filepath.Join(dataDir, "state.json"), stInit); err != nil {
+		t.Fatalf("SaveAtomic initial state: %v", err)
+	}
+
+	userSID := currentUserSIDForTest(t)
+	strictSDDL := ipc.BuildPipeSDDL(userSID)
+	if !strings.Contains(strictSDDL, "(A;;GA;;;"+userSID+")") {
+		t.Fatalf("BuildPipeSDDL(%q) = %q, missing user SID ACE", userSID, strictSDDL)
+	}
+
+	cfg := config.Default(t.TempDir(), userSID)
+	cfg.AntigravityServerExeName = "nonexistent-test-language-server.exe"
+	cfg.Probe.Endpoints = nil
+
+	sink := newTrayToastSink(newServiceLogNotifier(dataDir))
+	coord, err := engine.NewCoordinator(cfg, dataDir, engine.CoordinatorDeps{
+		WFP:      &noopTestWFP{},
+		ProcNet:  noopTestProcNet{},
+		Notifier: sink,
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	defer func() {
+		_ = coord.Close()
+	}()
+
+	pipeName := fmt.Sprintf(`\\.\pipe\ag-watchdog-ui-test-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	ln, err := ipc.ListenOn(pipeName, testPipeSDDLForCurrentProcess(t, userSID), coord.HandleIPC)
+	if err != nil {
+		t.Fatalf("ListenOn: %v", err)
+	}
+	defer ln.Close()
+
+	// 1. OpStatus reflects restored paused conversation.
+	reply, err := ipc.Call(pipeName, ipc.Message{Op: ipc.OpStatus}, time.Second)
+	if err != nil || !reply.OK || reply.State == nil {
+		t.Fatalf("OpStatus failed: reply=%+v err=%v", reply, err)
+	}
+	if _, ok := reply.State.PausedConversations["conv-paused-1"]; !ok {
+		t.Fatalf("expected restored conv-paused-1 in OpStatus, got %+v", reply.State.PausedConversations)
+	}
+
+	// 2. OpResumeConversation clears paused conversation & grants extra budget.
+	reply, err = ipc.Call(pipeName, ipc.Message{
+		Op:               ipc.OpResumeConversation,
+		ConversationID:   "conv-paused-1",
+		GrantExtraBudget: true,
+	}, time.Second)
+	if err != nil || !reply.OK || reply.State == nil {
+		t.Fatalf("OpResumeConversation failed: reply=%+v err=%v", reply, err)
+	}
+	if _, ok := reply.State.PausedConversations["conv-paused-1"]; ok {
+		t.Fatalf("expected conv-paused-1 removed after resume, got %+v", reply.State.PausedConversations)
+	}
+
+	// 3. OpProbeReport updates Coordinator probe outcome cleanly.
+	reply, err = ipc.Call(pipeName, ipc.Message{
+		Op: ipc.OpProbeReport,
+		Probe: &ipc.ProbeReport{
+			Reachable: true,
+			CheckedAt: time.Now().UTC().Format(time.RFC3339),
+			Source:    "tray-test",
+		},
+	}, time.Second)
+	if err != nil || !reply.OK {
+		t.Fatalf("OpProbeReport failed: reply=%+v err=%v", reply, err)
+	}
+	if !coord.LastProbeOutcome().Reachable {
+		t.Fatal("expected LastProbeOutcome.Reachable == true")
+	}
+
+	// 4. OpTrip transitions to TRIPPED and writes an incident file.
+	reply, err = ipc.Call(pipeName, ipc.Message{
+		Op:     ipc.OpTrip,
+		Reason: "ui integration test trip",
+	}, time.Second)
+	if err != nil || !reply.OK || reply.State == nil {
+		t.Fatalf("OpTrip failed: reply=%+v err=%v", reply, err)
+	}
+	if reply.State.GlobalState != state.StateTripped || reply.TripID == "" {
+		t.Fatalf("unexpected OpTrip state: %+v", reply)
+	}
+	if inc := FindLatestIncidentFile(filepath.Join(dataDir, "incidents")); inc == "" {
+		t.Fatal("expected incident file created after OpTrip")
+	}
+
+	// 5. OpUnlock restores NORMAL state and logs toast notification.
+	reply, err = ipc.Call(pipeName, ipc.Message{
+		Op:     ipc.OpUnlock,
+		Reason: "test-operator",
+	}, time.Second)
+	if err != nil || !reply.OK || reply.State == nil {
+		t.Fatalf("OpUnlock failed: reply=%+v err=%v", reply, err)
+	}
+	if reply.State.GlobalState != state.StateNormal {
+		t.Fatalf("expected NORMAL after OpUnlock, got %q", reply.State.GlobalState)
+	}
+
+	drained := sink.drain()
+	if len(drained) == 0 {
+		t.Fatal("expected queued toast notifications from Coordinator")
+	}
+	logBytes, err := os.ReadFile(filepath.Join(dataDir, "logs", "watchdog.log"))
+	if err != nil {
+		t.Fatalf("read watchdog.log: %v", err)
+	}
+	if !strings.Contains(string(logBytes), "[TOAST/") {
+		t.Fatalf("expected [TOAST/ entries in watchdog.log, got %q", string(logBytes))
+	}
+}
+
+func findMenuItem(t *testing.T, items []TrayMenuItem, kind TrayMenuItemKind) TrayMenuItem {
+	t.Helper()
+	for _, it := range items {
+		if it.Kind == kind {
+			return it
+		}
+	}
+	t.Fatalf("menu item of kind %q not found", kind)
+	return TrayMenuItem{}
+}
+
+func findMenuItemByID(t *testing.T, items []TrayMenuItem, id uint16) TrayMenuItem {
+	t.Helper()
+	for _, it := range items {
+		if it.ID == id {
+			return it
+		}
+	}
+	t.Fatalf("menu item with ID %d not found", id)
+	return TrayMenuItem{}
+}
+
+func currentUserSIDForTest(t *testing.T) string {
+	t.Helper()
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatalf("GetTokenUser: %v", err)
+	}
+	return tu.User.Sid.String()
+}
+
+func testPipeSDDLForCurrentProcess(t *testing.T, userSID string) string {
+	t.Helper()
+	sddl := ipc.BuildPipeSDDL(userSID)
+
+	tok := windows.GetCurrentProcessToken()
+	const (
+		tokenIsAppContainer    = 29
+		tokenAppContainerSidID = 31
+	)
+	var isAC, retLen uint32
+	if err := windows.GetTokenInformation(tok, tokenIsAppContainer, (*byte)(unsafe.Pointer(&isAC)), 4, &retLen); err != nil || isAC == 0 {
+		return sddl
+	}
+
+	var needed uint32
+	_ = windows.GetTokenInformation(tok, tokenAppContainerSidID, nil, 0, &needed)
+	if needed == 0 {
+		return sddl
+	}
+	buf := make([]byte, needed)
+	if err := windows.GetTokenInformation(tok, tokenAppContainerSidID, &buf[0], needed, &needed); err != nil {
+		t.Fatalf("GetTokenInformation(TokenAppContainerSid): %v", err)
+	}
+	type tokenAppContainerInfo struct {
+		TokenAppContainer *windows.SID
+	}
+	info := (*tokenAppContainerInfo)(unsafe.Pointer(&buf[0]))
+	if info.TokenAppContainer == nil {
+		return sddl
+	}
+	return sddl + "(A;;GA;;;" + info.TokenAppContainer.String() + ")S:(ML;;NW;;;LW)"
+}
