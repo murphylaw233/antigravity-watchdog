@@ -3,7 +3,9 @@
 package ui
 
 import (
+	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,7 +26,7 @@ import (
 func TestBuildTrayMenuModelAllStates(t *testing.T) {
 	t.Run("normal_unknown_probe", func(t *testing.T) {
 		st := state.Default()
-		model := BuildTrayMenuModel(st, false, false, time.Time{}, "")
+		model := BuildTrayMenuModel(st, false, false, time.Time{}, "", 0)
 
 		if model.State != state.StateNormal || model.IconColor != "green" {
 			t.Fatalf("got state=%q color=%q, want NORMAL/green", model.State, model.IconColor)
@@ -38,6 +40,10 @@ func TestBuildTrayMenuModelAllStates(t *testing.T) {
 		if model.ProbeLine != "网络探针: 未知 (上次成功: 无)" {
 			t.Fatalf("unexpected ProbeLine: %q", model.ProbeLine)
 		}
+		if model.TodayTokensLine != "今日监控 Token: 0 (只读估算)" {
+			t.Fatalf("unexpected TodayTokensLine: %q", model.TodayTokensLine)
+		}
+		assertTodayTokensUnderProbe(t, model.Items, model.ProbeLine, model.TodayTokensLine)
 		if model.PausedCount != 0 {
 			t.Fatalf("PausedCount = %d, want 0", model.PausedCount)
 		}
@@ -59,7 +65,7 @@ func TestBuildTrayMenuModelAllStates(t *testing.T) {
 			StartedAt: "2026-11-28T10:00:00Z",
 		}
 		lastOK := time.Date(2026, 11, 28, 14, 22, 10, 0, time.Local)
-		model := BuildTrayMenuModel(st, true, true, lastOK, "")
+		model := BuildTrayMenuModel(st, true, true, lastOK, "", 1200)
 
 		if model.State != state.StateDegraded || model.IconColor != "yellow" {
 			t.Fatalf("got state=%q color=%q, want DEGRADED/yellow", model.State, model.IconColor)
@@ -74,6 +80,10 @@ func TestBuildTrayMenuModelAllStates(t *testing.T) {
 		if model.ProbeLine != wantProbe {
 			t.Fatalf("ProbeLine = %q, want %q", model.ProbeLine, wantProbe)
 		}
+		if model.TodayTokensLine != "今日监控 Token: 1.2K (只读估算)" {
+			t.Fatalf("unexpected TodayTokensLine: %q", model.TodayTokensLine)
+		}
+		assertTodayTokensUnderProbe(t, model.Items, model.ProbeLine, model.TodayTokensLine)
 	})
 
 	t.Run("tripped_wfp_active_with_paused_and_incident", func(t *testing.T) {
@@ -94,7 +104,7 @@ func TestBuildTrayMenuModelAllStates(t *testing.T) {
 
 		lastOK := time.Date(2026, 11, 28, 14, 15, 0, 0, time.Local)
 		incPath := `C:\ProgramData\AntigravityWatchdog\incidents\20261128T142200Z_trip-42.json`
-		model := BuildTrayMenuModel(st, false, true, lastOK, incPath)
+		model := BuildTrayMenuModel(st, false, true, lastOK, incPath, 12_400_000)
 
 		if model.State != state.StateTripped || model.IconColor != "red" {
 			t.Fatalf("got state=%q color=%q, want TRIPPED/red", model.State, model.IconColor)
@@ -108,6 +118,10 @@ func TestBuildTrayMenuModelAllStates(t *testing.T) {
 		if !strings.HasPrefix(model.ProbeLine, "网络探针: 不可达 (上次成功: ") {
 			t.Fatalf("unexpected ProbeLine: %q", model.ProbeLine)
 		}
+		if model.TodayTokensLine != "今日监控 Token: 12.4M (只读估算)" {
+			t.Fatalf("unexpected TodayTokensLine: %q", model.TodayTokensLine)
+		}
+		assertTodayTokensUnderProbe(t, model.Items, model.ProbeLine, model.TodayTokensLine)
 		if model.PausedCount != 2 {
 			t.Fatalf("PausedCount = %d, want 2", model.PausedCount)
 		}
@@ -352,6 +366,210 @@ func TestStandaloneCoordinatorIPCRoundTrip(t *testing.T) {
 	if !strings.Contains(string(logBytes), "[TOAST/") {
 		t.Fatalf("expected [TOAST/ entries in watchdog.log, got %q", string(logBytes))
 	}
+}
+
+func TestAdaptiveProbingBackoffAndIdleToActiveWakeup(t *testing.T) {
+	var clkMu sync.Mutex
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		now = now.Add(d)
+	}
+
+	cfg := config.Default("", "")
+	cfg.Probe.Endpoints = []string{"https://example.invalid"}
+	cfg.Probe.ActiveIntervalSec = 8
+	cfg.Probe.IdleIntervalSec = 60
+
+	probed := make(chan time.Time, 8)
+	tr := &trayRuntime{
+		opts: trayOptions{
+			cfg:     cfg,
+			dataDir: t.TempDir(),
+			directControl: func(msg ipc.Message) ipc.Reply {
+				return ipc.Reply{OK: true}
+			},
+		},
+		nowFn: getNow,
+		probeFn: func(context.Context, []string, *url.URL, time.Duration) (bool, string) {
+			probed <- getNow()
+			return true, ""
+		},
+		currentState:  state.Default(),
+		prevPausedIDs: make(map[string]struct{}),
+		toastSink:     newTrayToastSink(nil),
+		probeWakeCh:   make(chan struct{}, 1),
+		stopCh:        make(chan struct{}),
+	}
+
+	// 1. Initial idle state begins at 60s.
+	idle0 := state.Default()
+	idle0.UpdatedAt = getNow().Format(time.RFC3339)
+	tr.applyStateObservation(idle0, false)
+	if got := tr.nextProbeInterval(); got != 60*time.Second {
+		t.Fatalf("initial idle interval = %v, want 60s", got)
+	}
+
+	// 2. Active conversation switches interval to 8s and queues wakeup.
+	advance(2 * time.Second)
+	active1 := state.Default()
+	active1.InFlightConversations["conv-1"] = state.InFlightConversation{StartedAt: getNow().Format(time.RFC3339)}
+	active1.UpdatedAt = getNow().Format(time.RFC3339)
+	tr.applyStateObservation(active1, false)
+	if got := tr.nextProbeInterval(); got != 8*time.Second {
+		t.Fatalf("active interval = %v, want 8s", got)
+	}
+	select {
+	case <-tr.probeWakeCh:
+	default:
+		t.Fatal("expected probeWakeCh signal on idle->active transition")
+	}
+
+	// 3. Conversation finishes -> cooldown keeps 8s, then repeated idle OpStatus polls with advancing UpdatedAt
+	// MUST NOT reset lastActivitySeen, allowing backoff to 60s after 60s cooldown.
+	advance(2 * time.Second)
+	idleDone := state.Default()
+	idleDone.UpdatedAt = getNow().Format(time.RFC3339)
+	tr.applyStateObservation(idleDone, false)
+	if got := tr.nextProbeInterval(); got != 8*time.Second {
+		t.Fatalf("during cooldown interval = %v, want 8s", got)
+	}
+
+	for i := 0; i < 32; i++ {
+		advance(2 * time.Second)
+		pollIdle := state.Default()
+		pollIdle.UpdatedAt = getNow().Format(time.RFC3339Nano)
+		tr.applyStateObservation(pollIdle, false)
+	}
+	if got := tr.nextProbeInterval(); got != 60*time.Second {
+		t.Fatalf("after 64s of UpdatedAt-only OpStatus polls, interval = %v, want 60s", got)
+	}
+
+	// 4. Verify live runProbeLoop sleeps on 60s idle timer and wakes immediately (<500ms) on idle->active transition.
+	tr.wg.Add(1)
+	go func() {
+		defer tr.wg.Done()
+		tr.runProbeLoop()
+	}()
+	defer tr.stopWorkers()
+
+	select {
+	case <-probed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial probe in runProbeLoop")
+	}
+
+	// Another idle OpStatus poll with advancing UpdatedAt must not wake probe loop.
+	advance(2 * time.Second)
+	idleAgain := state.Default()
+	idleAgain.UpdatedAt = getNow().Format(time.RFC3339Nano)
+	tr.applyStateObservation(idleAgain, false)
+	select {
+	case ts := <-probed:
+		t.Fatalf("unexpected probe %v during idle UpdatedAt-only poll", ts)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Transitioning back to active (in-flight or DEGRADED) must wake runProbeLoop immediately and restore 8s.
+	advance(2 * time.Second)
+	active2 := state.Default()
+	active2.InFlightConversations["conv-2"] = state.InFlightConversation{StartedAt: getNow().Format(time.RFC3339)}
+	active2.UpdatedAt = getNow().Format(time.RFC3339Nano)
+	tr.applyStateObservation(active2, false)
+
+	select {
+	case <-probed:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("runProbeLoop did not wake immediately on idle->active transition")
+	}
+	if got := tr.nextProbeInterval(); got != 8*time.Second {
+		t.Fatalf("post-wake interval = %v, want 8s", got)
+	}
+}
+
+func TestEstimateTodayTokens(t *testing.T) {
+	if got := EstimateTodayTokens("", time.Now()); got != 0 {
+		t.Fatalf("empty geminiRoot got %d, want 0", got)
+	}
+	if got := EstimateTodayTokens(filepath.Join(t.TempDir(), "missing"), time.Now()); got != 0 {
+		t.Fatalf("missing geminiRoot got %d, want 0", got)
+	}
+
+	geminiRoot := t.TempDir()
+	brainRoot := filepath.Join(geminiRoot, "antigravity", "brain")
+
+	loc := time.FixedZone("UTC+8", 8*3600)
+	now := time.Date(2026, 11, 28, 15, 0, 0, 0, loc)
+	yesterday := now.Add(-24 * time.Hour)
+
+	writeTranscript := func(convID, content string, modTime time.Time) {
+		p := filepath.Join(brainRoot, convID, ".system_generated", "logs", "transcript.jsonl")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+		if err := os.Chtimes(p, modTime, modTime); err != nil {
+			t.Fatalf("chtimes %s: %v", p, err)
+		}
+	}
+
+	// Today's file: mixes today turn (1500), empty-timestamp turn (500), yesterday turn (excluded), and fault (excluded).
+	todayLines := strings.Join([]string{
+		fmt.Sprintf(`{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"input_tokens":1000,"output_tokens":200,"cache_read_tokens":300}`, now.Add(-2*time.Hour).Format(time.RFC3339)),
+		`{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":500,"output_tokens":0,"cache_read_tokens":0}`,
+		fmt.Sprintf(`{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"input_tokens":90000,"output_tokens":1000,"cache_read_tokens":0}`, yesterday.Format(time.RFC3339)),
+		fmt.Sprintf(`{"source":"SYSTEM","type":"ERROR_MESSAGE","created_at":%q,"error":"code 503 API error (attempt 1)","input_tokens":9999}`, now.Format(time.RFC3339)),
+		`{not-valid-json`,
+	}, "\n") + "\n"
+	writeTranscript("conv-today", todayLines, now)
+
+	// Yesterday's file: skipped because ModTime is not today.
+	yesterdayLines := fmt.Sprintf(`{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":%q,"input_tokens":50000}`+"\n", now.Format(time.RFC3339))
+	writeTranscript("conv-yesterday", yesterdayLines, yesterday)
+
+	if got := EstimateTodayTokens(geminiRoot, now); got != 2000 {
+		t.Fatalf("EstimateTodayTokens = %d, want 2000", got)
+	}
+
+	for _, tc := range []struct {
+		tokens int64
+		want   string
+	}{
+		{0, "0"},
+		{420, "420"},
+		{1200, "1.2K"},
+		{12_400_000, "12.4M"},
+		{1_500_000_000, "1.5B"},
+	} {
+		if got := formatTokenCount(tc.tokens); got != tc.want {
+			t.Fatalf("formatTokenCount(%d) = %q, want %q", tc.tokens, got, tc.want)
+		}
+	}
+}
+
+func assertTodayTokensUnderProbe(t *testing.T, items []TrayMenuItem, probeLine, tokensLine string) {
+	t.Helper()
+	for i := range items {
+		if items[i].Text == probeLine {
+			if i+1 >= len(items) {
+				t.Fatalf("expected item after probeLine %q", probeLine)
+			}
+			next := items[i+1]
+			if next.Kind != TrayItemInfo || next.Enabled || next.Text != tokensLine {
+				t.Fatalf("item under probeLine = %+v, want disabled info %q", next, tokensLine)
+			}
+			return
+		}
+	}
+	t.Fatalf("probeLine %q not found in menu items", probeLine)
 }
 
 func findMenuItem(t *testing.T, items []TrayMenuItem, kind TrayMenuItemKind) TrayMenuItem {

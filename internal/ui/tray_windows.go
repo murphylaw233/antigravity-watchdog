@@ -3,8 +3,11 @@
 package ui
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -25,6 +28,7 @@ import (
 	"github.com/murph/antigravity-watchdog/internal/ipc"
 	"github.com/murph/antigravity-watchdog/internal/probe"
 	"github.com/murph/antigravity-watchdog/internal/state"
+	"github.com/murph/antigravity-watchdog/internal/transcript"
 	"golang.org/x/sys/windows"
 )
 
@@ -32,8 +36,9 @@ const (
 	trayClassName = "AntigravityWatchdogTrayWindow"
 	trayIconID    = 1
 
-	trayStatusPollInterval = 2 * time.Second
-	trayActiveCooldown     = 60 * time.Second
+	trayStatusPollInterval  = 2 * time.Second
+	trayTokenEstimatePeriod = 30 * time.Second
+	trayActiveCooldown      = 60 * time.Second
 	trayDefaultActiveProbe = 8 * time.Second
 	trayDefaultIdleProbe   = 60 * time.Second
 	trayDefaultProbeTO     = 6 * time.Second
@@ -251,6 +256,8 @@ type TrayMenuModel struct {
 	SummaryLine1        string
 	SummaryLine2        string
 	ProbeLine           string
+	TodayTokens         int64
+	TodayTokensLine     string
 	PausedCount         int
 	PausedConversations []TrayPausedConversation
 	LatestIncident      string
@@ -263,6 +270,7 @@ func BuildTrayMenuModel(
 	probeOK, probeKnown bool,
 	lastProbeSuccess time.Time,
 	latestIncident string,
+	todayTokens int64,
 ) TrayMenuModel {
 	if !st.GlobalState.Valid() {
 		st.GlobalState = state.StateNormal
@@ -308,6 +316,7 @@ func BuildTrayMenuModel(
 	summaryLine1 := "[●] Antigravity Watchdog — 状态: " + stateSummary
 	summaryLine2 := fmt.Sprintf("在途拦截: %s | WFP 闸门: %s", inFlightSummary, wfpSummary)
 	probeLine := fmt.Sprintf("网络探针: %s (上次成功: %s)", probeState, lastSuccessText)
+	todayTokensLine := fmt.Sprintf("今日监控 Token: %s (只读估算)", formatTokenCount(todayTokens))
 
 	pausedIDs := make([]string, 0, len(st.PausedConversations))
 	for convID := range st.PausedConversations {
@@ -354,6 +363,7 @@ func BuildTrayMenuModel(
 		},
 		{Kind: TrayItemSeparator},
 		{Kind: TrayItemInfo, Text: probeLine, Enabled: false},
+		{Kind: TrayItemInfo, Text: todayTokensLine, Enabled: false},
 		{Kind: TrayItemSeparator},
 		{Kind: TrayItemAction, ID: cmdIDOpenIncident, Text: "[ ] 打开最近一次事故报告 (.json)", Enabled: cleanIncident != ""},
 		{Kind: TrayItemAction, ID: cmdIDOpenLogs, Text: "[ ] 打开监控日志目录", Enabled: true},
@@ -369,11 +379,137 @@ func BuildTrayMenuModel(
 		SummaryLine1:        summaryLine1,
 		SummaryLine2:        summaryLine2,
 		ProbeLine:           probeLine,
+		TodayTokens:         todayTokens,
+		TodayTokensLine:     todayTokensLine,
 		PausedCount:         len(pausedList),
 		PausedConversations: pausedList,
 		LatestIncident:      cleanIncident,
 		Items:               items,
 	}
+}
+
+func formatTokenCount(tokens int64) string {
+	switch {
+	case tokens <= 0:
+		return "0"
+	case tokens < 1_000:
+		return fmt.Sprintf("%d", tokens)
+	case tokens < 1_000_000:
+		return fmt.Sprintf("%.1fK", float64(tokens)/1_000.0)
+	case tokens < 1_000_000_000:
+		return fmt.Sprintf("%.1fM", float64(tokens)/1_000_000.0)
+	default:
+		return fmt.Sprintf("%.1fB", float64(tokens)/1_000_000_000.0)
+	}
+}
+
+// EstimateTodayTokens performs a strictly read-only, shared-read scan across today's
+// <geminiRoot>\antigravity\brain\*\*.system_generated\logs\transcript.jsonl files
+// and sums TotalTokens() for KindSuccessTurn entries occurring on now's local date.
+func EstimateTodayTokens(geminiRoot string, now time.Time) int64 {
+	trimmedRoot := strings.TrimSpace(geminiRoot)
+	if trimmedRoot == "" {
+		return 0
+	}
+
+	brainRoot := filepath.Join(trimmedRoot, "antigravity", "brain")
+	entries, err := os.ReadDir(brainRoot)
+	if err != nil {
+		return 0
+	}
+
+	loc := now.Location()
+	if loc == nil {
+		loc = time.Local
+	}
+	todayY, todayM, todayD := now.In(loc).Date()
+
+	var total int64
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		convID := entry.Name()
+		transcriptPath := filepath.Join(brainRoot, convID, ".system_generated", "logs", "transcript.jsonl")
+		total += estimateFileTodayTokens(convID, transcriptPath, loc, todayY, todayM, todayD)
+	}
+	return total
+}
+
+func estimateFileTodayTokens(
+	convID, path string,
+	loc *time.Location,
+	todayY int, todayM time.Month, todayD int,
+) int64 {
+	f, err := openFileSharedReadUI(path)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		return 0
+	}
+
+	modY, modM, modD := info.ModTime().In(loc).Date()
+	if modY != todayY || modM != todayM || modD != todayD {
+		return 0
+	}
+
+	var sum int64
+	reader := bufio.NewReaderSize(f, 32*1024)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				if ev, err := transcript.ClassifyLine(convID, trimmed); err == nil && ev.Kind == transcript.KindSuccessTurn {
+					include := ev.CreatedAt.IsZero()
+					if !include {
+						evY, evM, evD := ev.CreatedAt.In(loc).Date()
+						include = evY == todayY && evM == todayM && evD == todayD
+					}
+					if include {
+						if tokens := ev.TotalTokens(); tokens > 0 {
+							sum += tokens
+						}
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			if errorsIsEOF(readErr) {
+				break
+			}
+			break
+		}
+	}
+	return sum
+}
+
+func errorsIsEOF(err error) bool {
+	return err == io.EOF
+}
+
+func openFileSharedReadUI(path string) (*os.File, error) {
+	pathPtr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	handle, err := windows.CreateFile(
+		pathPtr,
+		windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(handle), path), nil
 }
 
 func formatTrippedSummary(category, reason string) string {
@@ -665,28 +801,33 @@ func ensureTrayWindowClass(hInstance uintptr) error {
 }
 
 type trayRuntime struct {
-	opts      trayOptions
-	hwnd      uintptr
-	iconGreen uintptr
+	opts       trayOptions
+	hwnd       uintptr
+	iconGreen  uintptr
 	iconYellow uintptr
-	iconRed   uintptr
-	iconAdded bool
+	iconRed    uintptr
+	iconAdded  bool
+	nowFn      func() time.Time
+	probeFn    func(context.Context, []string, *url.URL, time.Duration) (bool, string)
 
-	mu               sync.Mutex
-	currentState     state.State
-	probeOK          bool
-	probeKnown       bool
-	lastProbeSuccess time.Time
-	lastActivitySeen time.Time
-	hasStatusInit    bool
-	prevGlobalState  state.GlobalState
-	prevTripID       string
-	prevPausedIDs    map[string]struct{}
+	mu                sync.Mutex
+	currentState      state.State
+	probeOK           bool
+	probeKnown        bool
+	lastProbeSuccess  time.Time
+	lastActivitySeen  time.Time
+	todayTokens       int64
+	lastTokenEstimate time.Time
+	hasStatusInit     bool
+	prevGlobalState   state.GlobalState
+	prevTripID        string
+	prevPausedIDs     map[string]struct{}
 
-	toastSink *trayToastSink
-	stopCh    chan struct{}
-	stopOnce  sync.Once
-	wg        sync.WaitGroup
+	toastSink   *trayToastSink
+	probeWakeCh chan struct{}
+	stopCh      chan struct{}
+	stopOnce    sync.Once
+	wg          sync.WaitGroup
 }
 
 func runTrayWithOptions(opts trayOptions) error {
@@ -733,9 +874,11 @@ func runTrayWithOptions(opts trayOptions) error {
 		iconGreen:     iconGreen,
 		iconYellow:    iconYellow,
 		iconRed:       iconRed,
+		nowFn:         func() time.Time { return time.Now().UTC() },
 		currentState:  state.Default(),
 		prevPausedIDs: make(map[string]struct{}),
 		toastSink:     sink,
+		probeWakeCh:   make(chan struct{}, 1),
 		stopCh:        make(chan struct{}),
 	}
 	defer tr.destroyIcons()
@@ -769,6 +912,7 @@ func runTrayWithOptions(opts trayOptions) error {
 	defer activeTrays.Delete(hwnd)
 
 	tr.refreshStatusOnce(opts.directControl == nil)
+	tr.refreshTodayTokensIfDue(true)
 	tr.syncNotifyIcon(false)
 	sink.attachWindow(hwnd)
 	defer sink.detachWindow()
@@ -823,7 +967,9 @@ func (tr *trayRuntime) startBackgroundWorkers() {
 			case <-tr.stopCh:
 				return
 			case <-ticker.C:
-				if tr.refreshStatusOnce(emitToasts) {
+				changed := tr.refreshStatusOnce(emitToasts)
+				tr.refreshTodayTokensIfDue(false)
+				if changed {
 					_, _, _ = procPostMessageW.Call(tr.hwnd, wmAppRefresh, 0, 0)
 				}
 			}
@@ -844,6 +990,23 @@ func (tr *trayRuntime) stopWorkers() {
 	tr.wg.Wait()
 }
 
+func (tr *trayRuntime) now() time.Time {
+	if tr.nowFn != nil {
+		return tr.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (tr *trayRuntime) wakeProbeLoop() {
+	if tr.probeWakeCh == nil {
+		return
+	}
+	select {
+	case tr.probeWakeCh <- struct{}{}:
+	default:
+	}
+}
+
 func (tr *trayRuntime) runProbeLoop() {
 	if len(tr.opts.cfg.Probe.Endpoints) == 0 {
 		return
@@ -859,6 +1022,14 @@ func (tr *trayRuntime) runProbeLoop() {
 		case <-tr.stopCh:
 			timer.Stop()
 			return
+		case <-tr.probeWakeCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			tr.executeSingleProbe()
 		case <-timer.C:
 			tr.executeSingleProbe()
 		}
@@ -875,10 +1046,9 @@ func (tr *trayRuntime) nextProbeInterval() time.Duration {
 		idleSec = int(trayDefaultIdleProbe / time.Second)
 	}
 
-	now := time.Now().UTC()
+	now := tr.now()
 	tr.mu.Lock()
-	active := len(tr.currentState.InFlightConversations) > 0 ||
-		tr.currentState.GlobalState == state.StateDegraded ||
+	active := isProbeActiveState(tr.currentState) ||
 		(!tr.lastActivitySeen.IsZero() && now.Sub(tr.lastActivitySeen) <= trayActiveCooldown)
 	tr.mu.Unlock()
 
@@ -886,6 +1056,10 @@ func (tr *trayRuntime) nextProbeInterval() time.Duration {
 		return time.Duration(activeSec) * time.Second
 	}
 	return time.Duration(idleSec) * time.Second
+}
+
+func isProbeActiveState(st state.State) bool {
+	return len(st.InFlightConversations) > 0 || st.GlobalState == state.StateDegraded
 }
 
 func (tr *trayRuntime) executeSingleProbe() {
@@ -896,10 +1070,14 @@ func (tr *trayRuntime) executeSingleProbe() {
 	proxyURL := resolveTrayProxyURL(tr.opts.cfg)
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+time.Second)
-	ok, errSummary := probe.CheckEndpoints(ctx, tr.opts.cfg.Probe.Endpoints, proxyURL, timeout)
+	probeCheck := tr.probeFn
+	if probeCheck == nil {
+		probeCheck = probe.CheckEndpoints
+	}
+	ok, errSummary := probeCheck(ctx, tr.opts.cfg.Probe.Endpoints, proxyURL, timeout)
 	cancel()
 
-	now := time.Now().UTC()
+	now := tr.now()
 	tr.mu.Lock()
 	tr.probeKnown = true
 	tr.probeOK = ok
@@ -918,7 +1096,9 @@ func (tr *trayRuntime) executeSingleProbe() {
 		},
 	}, trayIPCCallTimeout)
 
-	_, _, _ = procPostMessageW.Call(tr.hwnd, wmAppRefresh, 0, 0)
+	if tr.hwnd != 0 {
+		_, _, _ = procPostMessageW.Call(tr.hwnd, wmAppRefresh, 0, 0)
+	}
 }
 
 func resolveTrayProxyURL(cfg config.Config) *url.URL {
@@ -955,20 +1135,39 @@ func (tr *trayRuntime) refreshStatusOnce(emitTransitionToasts bool) bool {
 		return false
 	}
 
-	now := time.Now().UTC()
+	changed, toasts := tr.applyStateObservation(st, emitTransitionToasts)
+	for _, t := range toasts {
+		tr.toastSink.NotifyToast(t.level, t.title, t.body)
+	}
+	return changed
+}
+
+func (tr *trayRuntime) applyStateObservation(st state.State, emitTransitionToasts bool) (bool, []toastMessage) {
+	now := tr.now()
 	var toasts []toastMessage
+	var wakeProbe bool
 
 	tr.mu.Lock()
-	changed := !tr.hasStatusInit ||
-		tr.currentState.GlobalState != st.GlobalState ||
-		tr.currentState.WFPGateActive != st.WFPGateActive ||
-		tr.currentState.TripID != st.TripID ||
-		len(tr.currentState.InFlightConversations) != len(st.InFlightConversations) ||
-		len(tr.currentState.PausedConversations) != len(st.PausedConversations)
+	prev := tr.currentState
+	wasInit := tr.hasStatusInit
+	changed := !wasInit ||
+		prev.GlobalState != st.GlobalState ||
+		prev.WFPGateActive != st.WFPGateActive ||
+		prev.TripID != st.TripID ||
+		len(prev.InFlightConversations) != len(st.InFlightConversations) ||
+		len(prev.PausedConversations) != len(st.PausedConversations)
 
-	if len(st.InFlightConversations) > 0 || st.UpdatedAt != tr.currentState.UpdatedAt {
-		if tr.hasStatusInit || len(st.InFlightConversations) > 0 {
+	if !wasInit {
+		if isProbeActiveState(st) {
 			tr.lastActivitySeen = now
+		}
+	} else {
+		if detectRealActivity(prev, st) {
+			tr.lastActivitySeen = now
+		}
+		if (!isProbeActiveState(prev) && isProbeActiveState(st)) ||
+			(len(prev.InFlightConversations) == 0 && len(st.InFlightConversations) > 0) {
+			wakeProbe = true
 		}
 	}
 
@@ -986,10 +1185,87 @@ func (tr *trayRuntime) refreshStatusOnce(emitTransitionToasts bool) bool {
 	}
 	tr.mu.Unlock()
 
-	for _, t := range toasts {
-		tr.toastSink.NotifyToast(t.level, t.title, t.body)
+	if wakeProbe {
+		tr.wakeProbeLoop()
 	}
-	return changed
+	return changed, toasts
+}
+
+func detectRealActivity(prev, next state.State) bool {
+	if len(next.InFlightConversations) > 0 {
+		return true
+	}
+	if len(prev.InFlightConversations) > 0 && len(next.InFlightConversations) == 0 {
+		return true
+	}
+	if next.GlobalState != prev.GlobalState {
+		return true
+	}
+	if !inFlightKeysEqual(prev.InFlightConversations, next.InFlightConversations) {
+		return true
+	}
+	if !pausedMapsEqual(prev.PausedConversations, next.PausedConversations) {
+		return true
+	}
+	if !faultSlicesEqual(prev.RecentFaults, next.RecentFaults) {
+		return true
+	}
+	return false
+}
+
+func inFlightKeysEqual(a, b map[string]state.InFlightConversation) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func pausedMapsEqual(a, b map[string]state.PausedConversation) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+func faultSlicesEqual(a, b []state.FaultRecord) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (tr *trayRuntime) refreshTodayTokensIfDue(force bool) {
+	now := time.Now()
+	tr.mu.Lock()
+	due := force || tr.lastTokenEstimate.IsZero() || now.Sub(tr.lastTokenEstimate) >= trayTokenEstimatePeriod
+	geminiRoot := tr.opts.cfg.GeminiRoot
+	tr.mu.Unlock()
+
+	if !due {
+		return
+	}
+	tokens := EstimateTodayTokens(geminiRoot, now)
+
+	tr.mu.Lock()
+	tr.todayTokens = tokens
+	tr.lastTokenEstimate = now
+	tr.mu.Unlock()
 }
 
 func (tr *trayRuntime) detectTransitionToastsLocked(st state.State) []toastMessage {
@@ -1078,10 +1354,11 @@ func (tr *trayRuntime) snapshotMenuModel() TrayMenuModel {
 	probeOK := tr.probeOK
 	probeKnown := tr.probeKnown
 	lastSuccess := tr.lastProbeSuccess
+	todayTokens := tr.todayTokens
 	tr.mu.Unlock()
 
 	latestIncident := FindLatestIncidentFile(filepath.Join(tr.opts.dataDir, "incidents"))
-	return BuildTrayMenuModel(st, probeOK, probeKnown, lastSuccess, latestIncident)
+	return BuildTrayMenuModel(st, probeOK, probeKnown, lastSuccess, latestIncident, todayTokens)
 }
 
 func (tr *trayRuntime) iconForState(gs state.GlobalState) uintptr {
