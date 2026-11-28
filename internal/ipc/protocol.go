@@ -1,0 +1,96 @@
+package ipc
+
+import (
+	"strings"
+
+	"github.com/murph/antigravity-watchdog/internal/state"
+)
+
+// PipeName is the canonical Windows named pipe endpoint hosted by ag-watchdog.exe.
+const PipeName = `\\.\pipe\AntigravityWatchdog`
+
+// IPC message operations supported over the named pipe.
+const (
+	OpHookEvent          = "hook_event"
+	OpProbeReport        = "probe_report"
+	OpStatus             = "status"
+	OpTrip               = "trip"
+	OpUnlock             = "unlock"
+	OpResumeConversation = "resume_conversation"
+)
+
+// Decision values returned in Reply.Decision.
+// Note: DecisionAllow is an internal coordinator signal; hookclient must never emit "allow" on PreToolUse.
+const (
+	DecisionAllow     = "allow"
+	DecisionDeny      = "deny"
+	DecisionForceAsk  = "force_ask"
+	DecisionTerminate = "terminate"
+)
+
+// ToolCall describes the tool invocation payload provided on PreToolUse hooks.
+type ToolCall struct {
+	ID   string         `json:"id,omitempty"`
+	Name string         `json:"name,omitempty"`
+	Args map[string]any `json:"args,omitempty"`
+}
+
+// HookPayload matches the canonical camelCase stdin JSON schema injected by Antigravity hooks (Spec 5.1).
+type HookPayload struct {
+	HookEventName      string    `json:"hookEventName"`
+	ConversationID     string    `json:"conversationId,omitempty"`
+	TranscriptPath     string    `json:"transcriptPath,omitempty"`
+	WorkspacePaths     []string  `json:"workspacePaths,omitempty"`
+	ModelName          string    `json:"modelName,omitempty"`
+	LastUserInput      string    `json:"lastUserInput,omitempty"`
+	Cwd                string    `json:"cwd,omitempty"`
+	InvocationNum      int       `json:"invocationNum,omitempty"`
+	InitialNumSteps    int       `json:"initialNumSteps,omitempty"`
+	StepIdx            int       `json:"stepIdx,omitempty"`
+	ToolCall           *ToolCall `json:"toolCall,omitempty"`
+	ExecutionNum       int       `json:"executionNum,omitempty"`
+	TerminationReason  string    `json:"terminationReason,omitempty"`
+	Error              any       `json:"error,omitempty"`
+	FullyIdle          bool      `json:"fullyIdle,omitempty"`
+	ContinuationActive bool      `json:"continuationActive,omitempty"`
+}
+
+// ProbeReport carries an active HTTPS/TLS upstream probe result from the user-session tray or service fallback.
+type ProbeReport struct {
+	Reachable    bool   `json:"reachable"`
+	ErrorSummary string `json:"error_summary,omitempty"`
+	CheckedAt    string `json:"checked_at,omitempty"`
+	Source       string `json:"source,omitempty"`
+}
+
+// Message is the single-line JSON request envelope sent over the named pipe.
+type Message struct {
+	Op               string       `json:"op"`
+	Hook             *HookPayload `json:"hook,omitempty"`
+	Probe            *ProbeReport `json:"probe,omitempty"`
+	Reason           string       `json:"reason,omitempty"`
+	ConversationID   string       `json:"conversation_id,omitempty"`
+	GrantExtraBudget bool         `json:"grant_extra_budget,omitempty"`
+}
+
+// Reply is the single-line JSON response envelope returned by the named pipe server.
+type Reply struct {
+	OK          bool         `json:"ok"`
+	Decision    string       `json:"decision,omitempty"`
+	Reason      string       `json:"reason,omitempty"`
+	UserMessage string       `json:"user_message,omitempty"`
+	State       *state.State `json:"state,omitempty"`
+	Error       string       `json:"error,omitempty"`
+	TripID      string       `json:"trip_id,omitempty"`
+}
+
+// BuildPipeSDDL constructs a protected DACL granting Generic All to SYSTEM,
+// Built-in Administrators, and optionally the target interactive user's SID.
+func BuildPipeSDDL(userSID string) string {
+	const base = "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+	sid := strings.TrimSpace(userSID)
+	if sid == "" || strings.EqualFold(sid, "SY") || strings.EqualFold(sid, "BA") {
+		return base
+	}
+	return base + "(A;;GA;;;" + sid + ")"
+}
