@@ -1016,7 +1016,7 @@ func TestCoordinatorBehaviorGuardAndResumeConversation(t *testing.T) {
 		t.Fatalf("NewCoordinator failed: %v", err)
 	}
 
-	// Invocation 1 allowed, test repeat tool -> force_ask on 5th identical call.
+	// Invocation 1 allowed, test repeat tool -> force_ask on 10th identical call (calls 1..9 allow).
 	r1 := coord.HandleHookEvent(ipc.Message{
 		Op:   ipc.OpHookEvent,
 		Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-beh", InvocationNum: 1},
@@ -1024,7 +1024,7 @@ func TestCoordinatorBehaviorGuardAndResumeConversation(t *testing.T) {
 	if r1.Decision != ipc.DecisionAllow {
 		t.Fatalf("invocation 1 = %+v, want allow", r1)
 	}
-	for i := 1; i <= 5; i++ {
+	for i := 1; i <= 10; i++ {
 		clk.Advance(5 * time.Second)
 		tr := coord.HandleHookEvent(ipc.Message{
 			Op: ipc.OpHookEvent,
@@ -1034,11 +1034,11 @@ func TestCoordinatorBehaviorGuardAndResumeConversation(t *testing.T) {
 				ToolCall:       &ipc.ToolCall{Name: "read_file", Args: map[string]any{"path": "foo.go"}},
 			},
 		})
-		if i < 5 && tr.Decision != ipc.DecisionAllow {
+		if i < 10 && tr.Decision != ipc.DecisionAllow {
 			t.Fatalf("tool call #%d = %+v, want allow", i, tr)
 		}
-		if i == 5 && tr.Decision != ipc.DecisionForceAsk {
-			t.Fatalf("tool call #5 = %+v, want force_ask", tr)
+		if i == 10 && tr.Decision != ipc.DecisionForceAsk {
+			t.Fatalf("tool call #10 = %+v, want force_ask", tr)
 		}
 	}
 	coord.HandleHookEvent(ipc.Message{
@@ -1636,8 +1636,9 @@ func TestCoordinatorColdStartTrippedManualTripUpdatesIncidentActions(t *testing.
 func TestCoordinatorOpStatusAlertCursorProgression(t *testing.T) {
 	t0 := time.Date(2026, 11, 28, 18, 0, 0, 0, time.UTC)
 	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
 	clk := newFakeClock(t0)
-	coord, err := NewCoordinator(newTestConfig(filepath.Join(tmp, "gemini")), filepath.Join(tmp, "data"), CoordinatorDeps{
+	coord, err := NewCoordinator(newTestConfig(filepath.Join(tmp, "gemini")), dataDir, CoordinatorDeps{
 		WFP:      &mockWFP{},
 		ProcNet:  &mockProcNet{},
 		Probe:    &mockProbeRunner{reachable: true},
@@ -1655,32 +1656,210 @@ func TestCoordinatorOpStatusAlertCursorProgression(t *testing.T) {
 	}
 
 	coord.HandleHookEvent(ipc.Message{
-		Op:   ipc.OpHookEvent,
-		Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-alerts"},
+		Op: ipc.OpHookEvent,
+		Hook: &ipc.HookPayload{
+			HookEventName:  "PreInvocation",
+			ConversationID: "conv-alerts-12345678",
+			WorkspacePaths: []string{`D:\Work\MyProj`},
+			LastUserInput:  "帮我检查构建状态",
+		},
 	})
-	for i := 1; i <= 5; i++ {
+	for i := 1; i <= 20; i++ {
 		clk.Advance(2 * time.Second)
 		coord.HandleHookEvent(ipc.Message{
 			Op: ipc.OpHookEvent,
 			Hook: &ipc.HookPayload{
 				HookEventName:  "PreToolUse",
-				ConversationID: "conv-alerts",
+				ConversationID: "conv-alerts-12345678",
 				ToolCall:       &ipc.ToolCall{Name: "read_file", Args: map[string]any{"path": "x.go"}},
 			},
 		})
 	}
 
 	st1 := coord.HandleControl(ipc.Message{Op: ipc.OpStatus, SinceAlertID: 0})
-	if len(st1.Alerts) != 3 || st1.LatestAlertID != 3 {
-		t.Fatalf("expected 3 alerts (2x WARN + 1x FORCE_ASK), got alerts=%+v latest=%d", st1.Alerts, st1.LatestAlertID)
+	if len(st1.Alerts) != 2 || st1.LatestAlertID != 2 {
+		t.Fatalf("expected 2 alerts (10x + 20x FORCE_ASK), got alerts=%+v latest=%d", st1.Alerts, st1.LatestAlertID)
 	}
-	if st1.Alerts[2].Title != "Watchdog 重复工具调用确认" {
-		t.Fatalf("expected 3rd alert to be BehaviorForceAsk, got %+v", st1.Alerts[2])
+	if st1.Alerts[0].Title != "Watchdog 重复工具调用确认" ||
+		st1.Alerts[0].ConversationID != "conv-alerts-12345678" ||
+		st1.Alerts[0].ToolName != "read_file" ||
+		!strings.Contains(st1.Alerts[0].Body, "MyProj") ||
+		!strings.Contains(st1.Alerts[0].Body, "帮我检查构建状态") {
+		t.Fatalf("expected alert #1 with conv metadata, got %+v", st1.Alerts[0])
+	}
+
+	logRaw, err := os.ReadFile(filepath.Join(dataDir, "logs", "watchdog.log"))
+	if err != nil || !strings.Contains(string(logRaw), "REPEAT_TOOL") || !strings.Contains(string(logRaw), "conv-alerts-12345678") {
+		t.Fatalf("expected REPEAT_TOOL entry in watchdog.log, err=%v log=%q", err, string(logRaw))
 	}
 
 	coord.HandleControl(ipc.Message{Op: ipc.OpTrip, Reason: "manual stop"})
 	st2 := coord.HandleControl(ipc.Message{Op: ipc.OpStatus, SinceAlertID: st1.LatestAlertID})
-	if len(st2.Alerts) != 1 || st2.Alerts[0].ID != 4 || st2.LatestAlertID != 4 {
-		t.Fatalf("expected only alert #4 after cursor=3, got alerts=%+v latest=%d", st2.Alerts, st2.LatestAlertID)
+	if len(st2.Alerts) != 1 || st2.Alerts[0].ID != 3 || st2.LatestAlertID != 3 {
+		t.Fatalf("expected only alert #3 after cursor=2, got alerts=%+v latest=%d", st2.Alerts, st2.LatestAlertID)
+	}
+}
+
+func TestCoordinatorAlertPreferencesAndConversationLabels(t *testing.T) {
+	t0 := time.Date(2026, 11, 28, 22, 0, 0, 0, time.UTC)
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	geminiRoot := filepath.Join(tmp, "gemini")
+	clk := newFakeClock(t0)
+	notifier := &mockNotifier{}
+
+	cfg := newTestConfig(geminiRoot)
+	cfg.BehaviorGuard.BudgetMaxInvocations = 2
+	coord, err := NewCoordinator(cfg, dataDir, CoordinatorDeps{
+		WFP:      &mockWFP{},
+		ProcNet:  &mockProcNet{},
+		Probe:    &mockProbeRunner{reachable: true},
+		Notifier: notifier,
+		NowFn:    clk.Now,
+		BootTime: t0,
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator failed: %v", err)
+	}
+
+	convID := "b1158496-d58a-4e03-99f0-6bcc3dd42c48"
+	coord.HandleHookEvent(ipc.Message{
+		Op: ipc.OpHookEvent,
+		Hook: &ipc.HookPayload{
+			HookEventName:  "PreInvocation",
+			ConversationID: convID,
+			WorkspacePaths: []string{`D:\Dev\AI-Toolbox`},
+			LastUserInput:  "监控测试运行并清理临时文件",
+		},
+	})
+
+	snap := coord.StateSnapshot()
+	inf, ok := snap.InFlightConversations[convID]
+	if !ok || !strings.Contains(inf.Label, "AI-Toolbox") || !strings.Contains(inf.Label, "#b1158496") {
+		t.Fatalf("expected labeled InFlightConversation, got %+v", snap.InFlightConversations)
+	}
+
+	for i := 1; i <= 10; i++ {
+		clk.Advance(2 * time.Second)
+		r := coord.HandleHookEvent(ipc.Message{
+			Op: ipc.OpHookEvent,
+			Hook: &ipc.HookPayload{
+				HookEventName:  "PreToolUse",
+				ConversationID: convID,
+				ToolCall:       &ipc.ToolCall{Name: "manage_task", Args: map[string]any{"Action": "list"}},
+			},
+		})
+		if i == 10 && (r.Decision != ipc.DecisionForceAsk || !strings.Contains(r.Reason, "AI-Toolbox")) {
+			t.Fatalf("call #10 = %+v, want force_ask with label", r)
+		}
+	}
+
+	snapAfterAsk := coord.StateSnapshot()
+	if snapAfterAsk.LastToolAlert == nil || snapAfterAsk.LastToolAlert.ToolName != "manage_task" || snapAfterAsk.LastToolAlert.Count != 10 {
+		t.Fatalf("expected LastToolAlert recorded, got %+v", snapAfterAsk.LastToolAlert)
+	}
+
+	// Ignore tool -> 20th call must not trigger force_ask or toast.
+	rep := coord.HandleControl(ipc.Message{
+		Op: ipc.OpUpdateAlertPrefs,
+		AlertPref: &ipc.AlertPrefUpdate{
+			Action:   "ignore_tool",
+			ToolName: "manage_task",
+		},
+	})
+	if !rep.OK || len(rep.State.AlertPreferences.IgnoredTools) != 1 {
+		t.Fatalf("ignore_tool failed: %+v", rep)
+	}
+	beforeCalls := len(notifier.Toasts())
+	for i := 11; i <= 20; i++ {
+		clk.Advance(2 * time.Second)
+		r := coord.HandleHookEvent(ipc.Message{
+			Op: ipc.OpHookEvent,
+			Hook: &ipc.HookPayload{
+				HookEventName:  "PreToolUse",
+				ConversationID: convID,
+				ToolCall:       &ipc.ToolCall{Name: "manage_task", Args: map[string]any{"Action": "list"}},
+			},
+		})
+		if r.Decision != ipc.DecisionAllow {
+			t.Fatalf("ignored tool call #%d = %+v, want allow", i, r)
+		}
+	}
+	if len(notifier.Toasts()) != beforeCalls {
+		t.Fatalf("ignored tool emitted unexpected toast")
+	}
+
+	// Unignore tool & ignore conversation -> still suppressed; persistence across restart verified.
+	coord.HandleControl(ipc.Message{
+		Op:        ipc.OpUpdateAlertPrefs,
+		AlertPref: &ipc.AlertPrefUpdate{Action: "unignore_tool", ToolName: "manage_task"},
+	})
+	repConv := coord.HandleControl(ipc.Message{
+		Op:        ipc.OpUpdateAlertPrefs,
+		AlertPref: &ipc.AlertPrefUpdate{Action: "ignore_conv", ConversationID: convID},
+	})
+	if !repConv.OK || repConv.State.AlertPreferences.IgnoredConversations[convID] == "" {
+		t.Fatalf("ignore_conv failed: %+v", repConv)
+	}
+
+	// Restart coordinator and verify persisted ignore rules remain active.
+	coord2, err := NewCoordinator(cfg, dataDir, CoordinatorDeps{
+		WFP:      &mockWFP{},
+		ProcNet:  &mockProcNet{},
+		Probe:    &mockProbeRunner{reachable: true},
+		Notifier: notifier,
+		NowFn:    clk.Now,
+		BootTime: clk.Now(),
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator restart failed: %v", err)
+	}
+	for i := 1; i <= 12; i++ {
+		clk.Advance(2 * time.Second)
+		r := coord2.HandleHookEvent(ipc.Message{
+			Op: ipc.OpHookEvent,
+			Hook: &ipc.HookPayload{
+				HookEventName:  "PreToolUse",
+				ConversationID: convID,
+				ToolCall:       &ipc.ToolCall{Name: "read_file", Args: map[string]any{"path": "z.go"}},
+			},
+		})
+		if r.Decision != ipc.DecisionAllow {
+			t.Fatalf("persisted ignored conv call #%d = %+v, want allow", i, r)
+		}
+	}
+
+	// Toggle mute: repeat_tool suppressed, global OpTrip toast MUST still fire.
+	coord2.HandleControl(ipc.Message{Op: ipc.OpUpdateAlertPrefs, AlertPref: &ipc.AlertPrefUpdate{Action: "unignore_conv", ConversationID: convID}})
+	coord2.HandleControl(ipc.Message{Op: ipc.OpUpdateAlertPrefs, AlertPref: &ipc.AlertPrefUpdate{Action: "toggle_mute"}})
+	beforeMuteToasts := len(notifier.Toasts())
+	for i := 1; i <= 10; i++ {
+		clk.Advance(2 * time.Second)
+		r := coord2.HandleHookEvent(ipc.Message{
+			Op: ipc.OpHookEvent,
+			Hook: &ipc.HookPayload{
+				HookEventName:  "PreToolUse",
+				ConversationID: convID,
+				ToolCall:       &ipc.ToolCall{Name: "read_file", Args: map[string]any{"path": "m.go"}},
+			},
+		})
+		if r.Decision != ipc.DecisionAllow {
+			t.Fatalf("muted repeat tool call #%d = %+v, want allow", i, r)
+		}
+	}
+	if len(notifier.Toasts()) != beforeMuteToasts {
+		t.Fatalf("muted behavior alerts emitted toast unexpectedly")
+	}
+
+	coord2.HandleControl(ipc.Message{Op: ipc.OpTrip, Reason: "critical check"})
+	if len(notifier.Toasts()) != beforeMuteToasts+1 {
+		t.Fatalf("expected global OpTrip toast even when behavior alerts are muted")
+	}
+
+	repClear := coord2.HandleControl(ipc.Message{Op: ipc.OpUpdateAlertPrefs, AlertPref: &ipc.AlertPrefUpdate{Action: "clear_all"}})
+	if !repClear.OK || repClear.State.AlertPreferences.MuteBehaviorAlerts ||
+		len(repClear.State.AlertPreferences.IgnoredTools) != 0 ||
+		len(repClear.State.AlertPreferences.IgnoredConversations) != 0 {
+		t.Fatalf("clear_all did not reset prefs: %+v", repClear)
 	}
 }

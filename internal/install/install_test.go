@@ -899,4 +899,99 @@ func TestInstallStagesBinariesToInstallDir(t *testing.T) {
 	}
 }
 
+func TestInstallMigratesLegacyRepeatToolDefaultsOnly(t *testing.T) {
+	t.Parallel()
+
+	newFakeDeps := func() installDeps {
+		return installDeps{
+			resolveTargetUser: ResolveTargetUser,
+			applyACLs: func(dir, sid string) error {
+				return os.MkdirAll(dir, 0o755)
+			},
+			stopService:        func(string) error { return nil },
+			registerService:    func(string, string, mgr.Config, bool, ...string) error { return nil },
+			unregisterService:  func(string) error { return nil },
+			registerTrayTask:   func(string, string, string) error { return nil },
+			unregisterTrayTask: func(string) error { return nil },
+		}
+	}
+
+	const testSID = "S-1-5-21-100-200-300-1001"
+
+	t.Run("migrates_untouched_legacy_defaults", func(t *testing.T) {
+		tmp := t.TempDir()
+		profileDir := filepath.Join(tmp, "user")
+		dataDir := filepath.Join(tmp, "data")
+		if err := os.MkdirAll(filepath.Join(profileDir, ".gemini", "config"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		legacyCfg := config.Default(profileDir, testSID)
+		legacyCfg.BehaviorGuard.RepeatToolWarnCount = 3
+		legacyCfg.BehaviorGuard.RepeatToolWarnWindowSec = 60
+		legacyCfg.BehaviorGuard.RepeatToolAskCount = 5
+		legacyCfg.BehaviorGuard.RepeatToolAskWindowSec = 120
+		if err := config.SaveAtomic(filepath.Join(dataDir, "config.json"), legacyCfg); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := installWithDeps(InstallOptions{
+			InstallDir:        filepath.Join(tmp, "bin"),
+			DataDir:           dataDir,
+			UserProfile:       profileDir,
+			UserSID:           testSID,
+			HooksPathOverride: filepath.Join(profileDir, ".gemini", "config", "hooks.json"),
+		}, newFakeDeps()); err != nil {
+			t.Fatalf("installWithDeps: %v", err)
+		}
+
+		got, err := config.Load(filepath.Join(dataDir, "config.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.BehaviorGuard.RepeatToolWarnCount != 0 || got.BehaviorGuard.RepeatToolAskCount != 10 || got.BehaviorGuard.RepeatToolAskWindowSec != 300 {
+			t.Fatalf("legacy defaults not migrated: %+v", got.BehaviorGuard)
+		}
+	})
+
+	t.Run("preserves_custom_thresholds", func(t *testing.T) {
+		tmp := t.TempDir()
+		profileDir := filepath.Join(tmp, "user")
+		dataDir := filepath.Join(tmp, "data")
+		if err := os.MkdirAll(filepath.Join(profileDir, ".gemini", "config"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		customCfg := config.Default(profileDir, testSID)
+		customCfg.BehaviorGuard.RepeatToolWarnCount = 4
+		customCfg.BehaviorGuard.RepeatToolAskCount = 7
+		customCfg.BehaviorGuard.RepeatToolAskWindowSec = 180
+		if err := config.SaveAtomic(filepath.Join(dataDir, "config.json"), customCfg); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := installWithDeps(InstallOptions{
+			InstallDir:        filepath.Join(tmp, "bin"),
+			DataDir:           dataDir,
+			UserProfile:       profileDir,
+			UserSID:           testSID,
+			HooksPathOverride: filepath.Join(profileDir, ".gemini", "config", "hooks.json"),
+		}, newFakeDeps()); err != nil {
+			t.Fatalf("installWithDeps: %v", err)
+		}
+
+		got, err := config.Load(filepath.Join(dataDir, "config.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.BehaviorGuard.RepeatToolWarnCount != 4 || got.BehaviorGuard.RepeatToolAskCount != 7 || got.BehaviorGuard.RepeatToolAskWindowSec != 180 {
+			t.Fatalf("custom thresholds were overwritten: %+v", got.BehaviorGuard)
+		}
+	})
+}
+
 

@@ -137,6 +137,15 @@ func installWithDeps(opts InstallOptions, deps installDeps) error {
 		existingCfg.UserProfile = profile
 		existingCfg.UserSID = sid
 		existingCfg.GeminiRoot = filepath.Join(profile, ".gemini")
+		// Migrate untouched v1.0.0 repeat-tool defaults (3/60s warn, 5/120s ask) to 0 warn / 10 in 300s ask.
+		if existingCfg.BehaviorGuard.RepeatToolWarnCount == 3 &&
+			existingCfg.BehaviorGuard.RepeatToolWarnWindowSec == 60 &&
+			existingCfg.BehaviorGuard.RepeatToolAskCount == 5 &&
+			existingCfg.BehaviorGuard.RepeatToolAskWindowSec == 120 {
+			existingCfg.BehaviorGuard.RepeatToolWarnCount = 0
+			existingCfg.BehaviorGuard.RepeatToolAskCount = 10
+			existingCfg.BehaviorGuard.RepeatToolAskWindowSec = 300
+		}
 		cfg = existingCfg
 	}
 	if err := config.SaveAtomic(cfgPath, cfg); err != nil {

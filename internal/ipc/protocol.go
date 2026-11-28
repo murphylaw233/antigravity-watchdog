@@ -17,6 +17,7 @@ const (
 	OpTrip               = "trip"
 	OpUnlock             = "unlock"
 	OpResumeConversation = "resume_conversation"
+	OpUpdateAlertPrefs   = "update_alert_prefs"
 )
 
 // Decision values returned in Reply.Decision.
@@ -66,22 +67,36 @@ type ProbeReport struct {
 
 // ToastAlert represents a coordinator notification event relayed to the user-session tray.
 type ToastAlert struct {
-	ID        uint64 `json:"id"`
-	Level     string `json:"level"`
-	Title     string `json:"title"`
-	Body      string `json:"body"`
-	CreatedAt string `json:"created_at"`
+	ID             uint64 `json:"id"`
+	Level          string `json:"level"`
+	Title          string `json:"title"`
+	Body           string `json:"body"`
+	CreatedAt      string `json:"created_at"`
+	Metric         string `json:"metric,omitempty"`
+	ConversationID string `json:"conversation_id,omitempty"`
+	ConvLabel      string `json:"conv_label,omitempty"`
+	ToolName       string `json:"tool_name,omitempty"`
+}
+
+// AlertPrefUpdate mutates runtime Domain C mute or ignore preferences via OpUpdateAlertPrefs.
+type AlertPrefUpdate struct {
+	Action         string `json:"action"` // "toggle_mute", "set_mute", "ignore_tool", "unignore_tool", "ignore_conv", "unignore_conv", "clear_all"
+	Mute           bool   `json:"mute,omitempty"`
+	ToolName       string `json:"tool_name,omitempty"`
+	ConversationID string `json:"conversation_id,omitempty"`
+	Label          string `json:"label,omitempty"`
 }
 
 // Message is the single-line JSON request envelope sent over the named pipe.
 type Message struct {
-	Op               string       `json:"op"`
-	Hook             *HookPayload `json:"hook,omitempty"`
-	Probe            *ProbeReport `json:"probe,omitempty"`
-	Reason           string       `json:"reason,omitempty"`
-	ConversationID   string       `json:"conversation_id,omitempty"`
-	GrantExtraBudget bool         `json:"grant_extra_budget,omitempty"`
-	SinceAlertID     uint64       `json:"since_alert_id,omitempty"`
+	Op               string           `json:"op"`
+	Hook             *HookPayload     `json:"hook,omitempty"`
+	Probe            *ProbeReport     `json:"probe,omitempty"`
+	Reason           string           `json:"reason,omitempty"`
+	ConversationID   string           `json:"conversation_id,omitempty"`
+	GrantExtraBudget bool             `json:"grant_extra_budget,omitempty"`
+	SinceAlertID     uint64           `json:"since_alert_id,omitempty"`
+	AlertPref        *AlertPrefUpdate `json:"alert_pref,omitempty"`
 }
 
 // Reply is the single-line JSON response envelope returned by the named pipe server.

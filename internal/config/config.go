@@ -53,18 +53,19 @@ type NetworkBreakerConfig struct {
 
 // BehaviorGuardConfig configures Domain C per-conversation behavioral guardrails.
 type BehaviorGuardConfig struct {
-	Enabled                 bool    `json:"enabled"`
-	RepeatToolWarnCount     int     `json:"repeat_tool_warn_count"`
-	RepeatToolWarnWindowSec int     `json:"repeat_tool_warn_window_sec"`
-	RepeatToolAskCount      int     `json:"repeat_tool_ask_count"`
-	RepeatToolAskWindowSec  int     `json:"repeat_tool_ask_window_sec"`
-	NoProgressWarnMin       int     `json:"no_progress_warn_min"`
-	NoProgressPauseMin      int     `json:"no_progress_pause_min"`
-	BudgetMaxActiveMin      int     `json:"budget_max_active_min"`
-	BudgetMaxInvocations    int     `json:"budget_max_invocations"`
-	BudgetMaxTotalTokens    int64   `json:"budget_max_total_tokens"`
-	BudgetMaxUncachedTokens int64   `json:"budget_max_uncached_tokens"`
-	BudgetExtendRatio       float64 `json:"budget_extend_ratio"`
+	Enabled                 bool     `json:"enabled"`
+	RepeatToolWarnCount     int      `json:"repeat_tool_warn_count"`
+	RepeatToolWarnWindowSec int      `json:"repeat_tool_warn_window_sec"`
+	RepeatToolAskCount      int      `json:"repeat_tool_ask_count"`
+	RepeatToolAskWindowSec  int      `json:"repeat_tool_ask_window_sec"`
+	IgnoredRepeatTools      []string `json:"ignored_repeat_tools,omitempty"`
+	NoProgressWarnMin       int      `json:"no_progress_warn_min"`
+	NoProgressPauseMin      int      `json:"no_progress_pause_min"`
+	BudgetMaxActiveMin      int      `json:"budget_max_active_min"`
+	BudgetMaxInvocations    int      `json:"budget_max_invocations"`
+	BudgetMaxTotalTokens    int64    `json:"budget_max_total_tokens"`
+	BudgetMaxUncachedTokens int64    `json:"budget_max_uncached_tokens"`
+	BudgetExtendRatio       float64  `json:"budget_extend_ratio"`
 }
 
 // Default returns the specification-aligned default Config for the given user profile and SID.
@@ -103,10 +104,10 @@ func Default(userProfile, userSID string) Config {
 		},
 		BehaviorGuard: BehaviorGuardConfig{
 			Enabled:                 true,
-			RepeatToolWarnCount:     3,
+			RepeatToolWarnCount:     0,
 			RepeatToolWarnWindowSec: 60,
-			RepeatToolAskCount:      5,
-			RepeatToolAskWindowSec:  120,
+			RepeatToolAskCount:      10,
+			RepeatToolAskWindowSec:  300,
 			NoProgressWarnMin:       15,
 			NoProgressPauseMin:      25,
 			BudgetMaxActiveMin:      45,

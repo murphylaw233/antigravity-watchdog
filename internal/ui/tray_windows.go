@@ -45,13 +45,19 @@ const (
 	trayIPCCallTimeout     = 1500 * time.Millisecond
 	trayStatusCallTimeout  = 400 * time.Millisecond
 
-	cmdIDTrip         uint16 = 1001
-	cmdIDUnlock       uint16 = 1002
-	cmdIDOpenIncident uint16 = 1003
-	cmdIDOpenLogs     uint16 = 1004
-	cmdIDOpenConfig   uint16 = 1005
-	cmdIDExit         uint16 = 1006
-	cmdIDResumeBase   uint16 = 2000
+	cmdIDTrip             uint16 = 1001
+	cmdIDUnlock           uint16 = 1002
+	cmdIDOpenIncident     uint16 = 1003
+	cmdIDOpenLogs         uint16 = 1004
+	cmdIDOpenConfig       uint16 = 1005
+	cmdIDExit             uint16 = 1006
+	cmdIDToggleMute       uint16 = 1007
+	cmdIDIgnoreLastTool   uint16 = 1008
+	cmdIDIgnoreLastConv   uint16 = 1009
+	cmdIDClearIgnores     uint16 = 1010
+	cmdIDResumeBase       uint16 = 2000
+	cmdIDUnignoreToolBase uint16 = 3000
+	cmdIDUnignoreConvBase uint16 = 3500
 
 	timerRefreshID uintptr = 1
 	timerRefreshMs uint32  = 2000
@@ -64,10 +70,11 @@ const (
 	wmAppTray       = wmUser + 1
 	wmAppNotify     = wmUser + 2
 	wmAppRefresh    = wmUser + 3
-	wmLButtonUp     = 0x0202
-	wmLButtonDblClk = 0x0203
-	wmRButtonUp     = 0x0205
-	wmContextMenu   = 0x007B
+	wmLButtonUp         = 0x0202
+	wmLButtonDblClk     = 0x0203
+	wmRButtonUp         = 0x0205
+	wmContextMenu       = 0x007B
+	ninBalloonUserClick = 0x0405
 
 	nimAdd     = 0x00000000
 	nimModify  = 0x00000001
@@ -84,6 +91,7 @@ const (
 	mfString    = 0x00000000
 	mfGrayed    = 0x00000001
 	mfDisabled  = 0x00000002
+	mfChecked   = 0x00000008
 	mfPopup     = 0x00000010
 	mfSeparator = 0x00000800
 
@@ -244,7 +252,9 @@ type TrayMenuItem struct {
 	ID             uint16
 	Text           string
 	Enabled        bool
+	Checked        bool
 	ConversationID string
+	Target         string
 	Children       []TrayMenuItem
 }
 
@@ -329,7 +339,7 @@ func BuildTrayMenuModel(
 	for i, convID := range pausedIDs {
 		p := st.PausedConversations[convID]
 		cmdID := uint16(int(cmdIDResumeBase) + i)
-		label := formatPausedLabel(convID, p.Reason)
+		label := formatPausedLabel(convID, p.Label, p.Reason)
 		pausedList = append(pausedList, TrayPausedConversation{
 			ConversationID: convID,
 			Reason:         p.Reason,
@@ -346,6 +356,7 @@ func BuildTrayMenuModel(
 		})
 	}
 
+	alertPrefsItem := buildAlertPrefsSubmenu(st)
 	cleanIncident := strings.TrimSpace(latestIncident)
 	tooltip := buildTrayTooltip(st, probeState)
 
@@ -361,6 +372,7 @@ func BuildTrayMenuModel(
 			Enabled:  len(pausedList) > 0,
 			Children: pausedChildren,
 		},
+		alertPrefsItem,
 		{Kind: TrayItemSeparator},
 		{Kind: TrayItemInfo, Text: probeLine, Enabled: false},
 		{Kind: TrayItemInfo, Text: todayTokensLine, Enabled: false},
@@ -527,8 +539,138 @@ func formatTrippedSummary(category, reason string) string {
 	}
 }
 
-func formatPausedLabel(convID, reason string) string {
-	idLabel := truncateRunes(strings.TrimSpace(convID), 28)
+func buildAlertPrefsSubmenu(st state.State) TrayMenuItem {
+	prefs := st.AlertPreferences
+	ignoredTools := make([]string, 0, len(prefs.IgnoredTools))
+	for _, t := range prefs.IgnoredTools {
+		if trimmed := strings.TrimSpace(t); trimmed != "" {
+			ignoredTools = append(ignoredTools, trimmed)
+		}
+	}
+	sort.Slice(ignoredTools, func(i, j int) bool {
+		return strings.ToLower(ignoredTools[i]) < strings.ToLower(ignoredTools[j])
+	})
+
+	ignoredConvIDs := make([]string, 0, len(prefs.IgnoredConversations))
+	for convID := range prefs.IgnoredConversations {
+		ignoredConvIDs = append(ignoredConvIDs, convID)
+	}
+	sort.Strings(ignoredConvIDs)
+
+	ignoreCount := len(ignoredTools) + len(ignoredConvIDs)
+	subTitle := "[ ] 提示与忽略设置"
+	switch {
+	case prefs.MuteBehaviorAlerts && ignoreCount > 0:
+		subTitle = fmt.Sprintf("[~] 提示与忽略设置 (已静音 · 已忽略 %d 项)", ignoreCount)
+	case prefs.MuteBehaviorAlerts:
+		subTitle = "[~] 提示与忽略设置 (已静音)"
+	case ignoreCount > 0:
+		subTitle = fmt.Sprintf("[~] 提示与忽略设置 (已忽略 %d 项)", ignoreCount)
+	}
+
+	children := []TrayMenuItem{
+		{
+			Kind:    TrayItemAction,
+			ID:      cmdIDToggleMute,
+			Text:    "静音行为提醒（忽略重复工具与预警弹窗，保留熔断与暂停）",
+			Enabled: true,
+			Checked: prefs.MuteBehaviorAlerts,
+		},
+	}
+
+	if st.LastToolAlert != nil {
+		toolName := strings.TrimSpace(st.LastToolAlert.ToolName)
+		convID := strings.TrimSpace(st.LastToolAlert.ConversationID)
+		showTool := toolName != "" && !containsStringFold(ignoredTools, toolName)
+		_, convAlreadyIgnored := prefs.IgnoredConversations[convID]
+		showConv := convID != "" && !convAlreadyIgnored
+
+		if showTool || showConv {
+			children = append(children, TrayMenuItem{Kind: TrayItemSeparator})
+			if showTool {
+				children = append(children, TrayMenuItem{
+					Kind:    TrayItemAction,
+					ID:      cmdIDIgnoreLastTool,
+					Text:    fmt.Sprintf("忽略最近工具 %q（不再提示）", truncateRunes(toolName, 24)),
+					Enabled: true,
+					Target:  toolName,
+				})
+			}
+			if showConv {
+				convLabel := strings.TrimSpace(st.LastToolAlert.Label)
+				if convLabel == "" {
+					convLabel = truncateRunes(convID, 28)
+				}
+				children = append(children, TrayMenuItem{
+					Kind:           TrayItemAction,
+					ID:             cmdIDIgnoreLastConv,
+					Text:           fmt.Sprintf("忽略最近对话 %s", truncateRunes(convLabel, 36)),
+					Enabled:        true,
+					ConversationID: convID,
+					Target:         convLabel,
+				})
+			}
+		}
+	}
+
+	if ignoreCount > 0 {
+		children = append(children, TrayMenuItem{Kind: TrayItemSeparator})
+		for i, toolName := range ignoredTools {
+			children = append(children, TrayMenuItem{
+				Kind:    TrayItemAction,
+				ID:      uint16(int(cmdIDUnignoreToolBase) + i),
+				Text:    fmt.Sprintf("恢复提示：工具 %q", truncateRunes(toolName, 24)),
+				Enabled: true,
+				Target:  toolName,
+			})
+		}
+		for i, convID := range ignoredConvIDs {
+			convLabel := strings.TrimSpace(prefs.IgnoredConversations[convID])
+			if convLabel == "" {
+				convLabel = truncateRunes(convID, 28)
+			}
+			children = append(children, TrayMenuItem{
+				Kind:           TrayItemAction,
+				ID:             uint16(int(cmdIDUnignoreConvBase) + i),
+				Text:           fmt.Sprintf("恢复提示：对话 %s", truncateRunes(convLabel, 36)),
+				Enabled:        true,
+				ConversationID: convID,
+				Target:         convLabel,
+			})
+		}
+		children = append(children, TrayMenuItem{Kind: TrayItemSeparator})
+		children = append(children, TrayMenuItem{
+			Kind:    TrayItemAction,
+			ID:      cmdIDClearIgnores,
+			Text:    "清空全部忽略并恢复提示",
+			Enabled: true,
+		})
+	}
+
+	return TrayMenuItem{
+		Kind:     TrayItemSubmenu,
+		Text:     subTitle,
+		Enabled:  true,
+		Children: children,
+	}
+}
+
+func containsStringFold(items []string, target string) bool {
+	for _, item := range items {
+		if strings.EqualFold(strings.TrimSpace(item), strings.TrimSpace(target)) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatPausedLabel(convID, convLabel, reason string) string {
+	idLabel := strings.TrimSpace(convLabel)
+	if idLabel == "" {
+		idLabel = truncateRunes(strings.TrimSpace(convID), 28)
+	} else {
+		idLabel = truncateRunes(idLabel, 36)
+	}
 	rsn := truncateRunes(strings.TrimSpace(reason), 36)
 	if rsn == "" {
 		return idLabel
@@ -593,28 +735,52 @@ func truncateUTF16Units(s string, maxUnits int) string {
 	return s
 }
 
-// resolveMenuCommand maps a Win32 menu command ID back to its high-level action and optional conversation ID.
-func resolveMenuCommand(model TrayMenuModel, cmdID uint16) (action string, convID string) {
+// resolveMenuCommand maps a Win32 menu command ID back to its high-level action, conversation ID, and target.
+func resolveMenuCommand(model TrayMenuModel, cmdID uint16) (action string, convID string, target string) {
 	switch cmdID {
 	case cmdIDTrip:
-		return "trip", ""
+		return "trip", "", ""
 	case cmdIDUnlock:
-		return "unlock", ""
+		return "unlock", "", ""
 	case cmdIDOpenIncident:
-		return "open_incident", ""
+		return "open_incident", "", ""
 	case cmdIDOpenLogs:
-		return "open_logs", ""
+		return "open_logs", "", ""
 	case cmdIDOpenConfig:
-		return "open_config", ""
+		return "open_config", "", ""
 	case cmdIDExit:
-		return "exit", ""
+		return "exit", "", ""
+	case cmdIDToggleMute:
+		return "toggle_mute", "", ""
+	case cmdIDClearIgnores:
+		return "clear_ignores", "", ""
 	}
 	for _, p := range model.PausedConversations {
 		if p.CommandID == cmdID {
-			return "resume_conversation", p.ConversationID
+			return "resume_conversation", p.ConversationID, ""
 		}
 	}
-	return "", ""
+	for _, item := range model.Items {
+		if item.Kind != TrayItemSubmenu {
+			continue
+		}
+		for _, child := range item.Children {
+			if child.ID != cmdID {
+				continue
+			}
+			switch {
+			case cmdID == cmdIDIgnoreLastTool:
+				return "ignore_last_tool", "", child.Target
+			case cmdID == cmdIDIgnoreLastConv:
+				return "ignore_last_conv", child.ConversationID, child.Target
+			case cmdID >= cmdIDUnignoreToolBase && cmdID < cmdIDUnignoreConvBase:
+				return "unignore_tool", "", child.Target
+			case cmdID >= cmdIDUnignoreConvBase:
+				return "unignore_conv", child.ConversationID, child.Target
+			}
+		}
+	}
+	return "", "", ""
 }
 
 // FindLatestIncidentFile returns the full path to the newest *.json file in incidentsDir, or "" if none exists.
@@ -657,9 +823,13 @@ func FindLatestIncidentFile(incidentsDir string) string {
 }
 
 type toastMessage struct {
-	level string
-	title string
-	body  string
+	level     string
+	title     string
+	body      string
+	metric    string
+	convID    string
+	convLabel string
+	toolName  string
 }
 
 type trayToastSink struct {
@@ -675,18 +845,26 @@ func newTrayToastSink(fallback engine.Notifier) *trayToastSink {
 }
 
 func (s *trayToastSink) NotifyToast(level, title, body string) {
+	s.NotifyAlert(toastMessage{
+		level: level,
+		title: title,
+		body:  body,
+	})
+}
+
+func (s *trayToastSink) NotifyAlert(msg toastMessage) {
 	if s == nil {
 		return
 	}
 	if s.fallback != nil {
-		s.fallback.NotifyToast(level, title, body)
+		s.fallback.NotifyToast(msg.level, msg.title, msg.body)
 	}
 
 	s.mu.Lock()
 	if len(s.queue) >= 32 {
 		s.queue = append(s.queue[:0], s.queue[1:]...)
 	}
-	s.queue = append(s.queue, toastMessage{level: level, title: title, body: body})
+	s.queue = append(s.queue, msg)
 	hwnd := s.hwnd
 	s.mu.Unlock()
 
@@ -824,6 +1002,7 @@ type trayRuntime struct {
 	prevGlobalState   state.GlobalState
 	prevTripID        string
 	prevPausedIDs     map[string]struct{}
+	lastShownToast    toastMessage
 
 	toastSink   *trayToastSink
 	probeWakeCh chan struct{}
@@ -1183,10 +1362,18 @@ func (tr *trayRuntime) refreshStatusOnce(emitTransitionToasts bool) bool {
 
 	changed, transitionToasts := tr.applyStateObservation(st, emitStateDiffToasts)
 	for _, a := range pendingAlerts {
-		tr.toastSink.NotifyToast(a.Level, a.Title, a.Body)
+		tr.toastSink.NotifyAlert(toastMessage{
+			level:     a.Level,
+			title:     a.Title,
+			body:      a.Body,
+			metric:    a.Metric,
+			convID:    a.ConversationID,
+			convLabel: a.ConvLabel,
+			toolName:  a.ToolName,
+		})
 	}
 	for _, t := range transitionToasts {
-		tr.toastSink.NotifyToast(t.level, t.title, t.body)
+		tr.toastSink.NotifyAlert(t)
 	}
 	return changed
 }
@@ -1204,7 +1391,9 @@ func (tr *trayRuntime) applyStateObservation(st state.State, emitTransitionToast
 		prev.WFPGateActive != st.WFPGateActive ||
 		prev.TripID != st.TripID ||
 		len(prev.InFlightConversations) != len(st.InFlightConversations) ||
-		len(prev.PausedConversations) != len(st.PausedConversations)
+		len(prev.PausedConversations) != len(st.PausedConversations) ||
+		alertPrefsChanged(prev.AlertPreferences, st.AlertPreferences) ||
+		lastToolAlertChanged(prev.LastToolAlert, st.LastToolAlert)
 
 	if !wasInit {
 		if isProbeActiveState(st) {
@@ -1285,6 +1474,39 @@ func pausedMapsEqual(a, b map[string]state.PausedConversation) bool {
 		}
 	}
 	return true
+}
+
+func alertPrefsChanged(a, b state.AlertPreferences) bool {
+	if a.MuteBehaviorAlerts != b.MuteBehaviorAlerts {
+		return true
+	}
+	if len(a.IgnoredTools) != len(b.IgnoredTools) {
+		return true
+	}
+	for i := range a.IgnoredTools {
+		if a.IgnoredTools[i] != b.IgnoredTools[i] {
+			return true
+		}
+	}
+	if len(a.IgnoredConversations) != len(b.IgnoredConversations) {
+		return true
+	}
+	for k, va := range a.IgnoredConversations {
+		if vb, ok := b.IgnoredConversations[k]; !ok || va != vb {
+			return true
+		}
+	}
+	return false
+}
+
+func lastToolAlertChanged(a, b *state.ToolAlertSummary) bool {
+	if a == nil && b == nil {
+		return false
+	}
+	if a == nil || b == nil {
+		return true
+	}
+	return *a != *b
 }
 
 func faultSlicesEqual(a, b []state.FaultRecord) bool {
@@ -1374,10 +1596,14 @@ func (tr *trayRuntime) detectTransitionToastsLocked(st state.State) []toastMessa
 	sort.Strings(pausedIDs)
 	for _, convID := range pausedIDs {
 		p := st.PausedConversations[convID]
+		convDisplay := strings.TrimSpace(p.Label)
+		if convDisplay == "" {
+			convDisplay = convID
+		}
 		out = append(out, toastMessage{
 			level: engine.ToastLevelWarn,
 			title: "Watchdog 单任务保护暂停",
-			body:  fmt.Sprintf("会话 %s 已暂停：%s", convID, p.Reason),
+			body:  fmt.Sprintf("会话 %s 已暂停：%s", convDisplay, p.Reason),
 		})
 	}
 
@@ -1457,6 +1683,8 @@ func (tr *trayRuntime) flushToasts() {
 	model := tr.snapshotMenuModel()
 	iconHandle := tr.iconForState(model.State)
 
+	var lastToast toastMessage
+	var hasLast bool
 	for _, t := range toasts {
 		var nid notifyIconDataW
 		nid.CbSize = uint32(unsafe.Sizeof(nid))
@@ -1478,6 +1706,13 @@ func (tr *trayRuntime) flushToasts() {
 		if ret != 0 {
 			tr.iconAdded = true
 		}
+		lastToast = t
+		hasLast = true
+	}
+	if hasLast {
+		tr.mu.Lock()
+		tr.lastShownToast = lastToast
+		tr.mu.Unlock()
 	}
 }
 
@@ -1554,6 +1789,9 @@ func buildWin32PopupMenu(model TrayMenuModel) (uintptr, error) {
 			if !item.Enabled {
 				flags |= mfGrayed | mfDisabled
 			}
+			if item.Checked {
+				flags |= mfChecked
+			}
 			textPtr, _ := windows.UTF16PtrFromString(item.Text)
 			_, _, _ = procAppendMenuW.Call(hMenu, uintptr(flags), uintptr(item.ID), uintptr(unsafe.Pointer(textPtr)))
 
@@ -1567,9 +1805,16 @@ func buildWin32PopupMenu(model TrayMenuModel) (uintptr, error) {
 				_, _, _ = procAppendMenuW.Call(subMenu, mfString|mfGrayed|mfDisabled, 0, uintptr(unsafe.Pointer(emptyPtr)))
 			} else {
 				for _, child := range item.Children {
+					if child.Kind == TrayItemSeparator {
+						_, _, _ = procAppendMenuW.Call(subMenu, mfSeparator, 0, 0)
+						continue
+					}
 					childFlags := uint32(mfString)
 					if !child.Enabled {
 						childFlags |= mfGrayed | mfDisabled
+					}
+					if child.Checked {
+						childFlags |= mfChecked
 					}
 					childPtr, _ := windows.UTF16PtrFromString(child.Text)
 					_, _, _ = procAppendMenuW.Call(subMenu, uintptr(childFlags), uintptr(child.ID), uintptr(unsafe.Pointer(childPtr)))
@@ -1588,7 +1833,7 @@ func buildWin32PopupMenu(model TrayMenuModel) (uintptr, error) {
 }
 
 func (tr *trayRuntime) handleMenuCommand(model TrayMenuModel, cmdID uint16) {
-	action, convID := resolveMenuCommand(model, cmdID)
+	action, convID, target := resolveMenuCommand(model, cmdID)
 	switch action {
 	case "trip":
 		reply, err := tr.callIPC(ipc.Message{
@@ -1639,6 +1884,37 @@ func (tr *trayRuntime) handleMenuCommand(model TrayMenuModel, cmdID uint16) {
 		}
 		tr.refreshStatusOnce(false)
 		tr.syncNotifyIcon(false)
+
+	case "toggle_mute":
+		tr.applyAlertPrefUpdate("切换静音状态失败", ipc.AlertPrefUpdate{Action: "toggle_mute"})
+
+	case "ignore_last_tool", "unignore_tool":
+		ipcAction := "ignore_tool"
+		errPrefix := "设置忽略工具失败"
+		if action == "unignore_tool" {
+			ipcAction = "unignore_tool"
+			errPrefix = "恢复工具提示失败"
+		}
+		tr.applyAlertPrefUpdate(errPrefix, ipc.AlertPrefUpdate{
+			Action:   ipcAction,
+			ToolName: target,
+		})
+
+	case "ignore_last_conv", "unignore_conv":
+		ipcAction := "ignore_conv"
+		errPrefix := "设置忽略对话失败"
+		if action == "unignore_conv" {
+			ipcAction = "unignore_conv"
+			errPrefix = "恢复对话提示失败"
+		}
+		tr.applyAlertPrefUpdate(errPrefix, ipc.AlertPrefUpdate{
+			Action:         ipcAction,
+			ConversationID: convID,
+			Label:          target,
+		})
+
+	case "clear_ignores":
+		tr.applyAlertPrefUpdate("清空忽略设置失败", ipc.AlertPrefUpdate{Action: "clear_all"})
 
 	case "open_incident":
 		incidentPath := model.LatestIncident
@@ -1704,6 +1980,52 @@ func (tr *trayRuntime) openPathWithShell(target string, isDir bool) {
 	}
 }
 
+func (tr *trayRuntime) applyAlertPrefUpdate(errPrefix string, upd ipc.AlertPrefUpdate) bool {
+	reply, err := tr.callIPC(ipc.Message{
+		Op:        ipc.OpUpdateAlertPrefs,
+		AlertPref: &upd,
+	}, trayIPCCallTimeout)
+	if err != nil || !reply.OK {
+		errMsg := formatIPCActionError(errPrefix, err, reply.Error)
+		showMessageBox(tr.hwnd, errMsg, "Antigravity Watchdog", mbIconError|mbSetForeground)
+		return false
+	}
+	tr.refreshStatusOnce(false)
+	tr.syncNotifyIcon(false)
+	return true
+}
+
+func (tr *trayRuntime) handleBalloonClick() {
+	tr.mu.Lock()
+	toast := tr.lastShownToast
+	tr.mu.Unlock()
+
+	if toast.metric != "repeat_tool" || strings.TrimSpace(toast.convID) == "" {
+		tr.showContextMenu()
+		return
+	}
+
+	convLabel := strings.TrimSpace(toast.convLabel)
+	if convLabel == "" {
+		convLabel = toast.convID
+	}
+	prompt := fmt.Sprintf(
+		"检测到该对话触发重复工具调用提醒：\n\n对话：%s\n完整编号：%s\n工具：%s\n\n是否【忽略该对话】的重复工具调用提醒？\n（仅屏蔽此对话的“重复调用”提醒，全局网络熔断与单任务预算保护仍正常生效；之后也可在托盘「提示与忽略设置」中随时恢复。）",
+		convLabel,
+		toast.convID,
+		nonEmptyString(toast.toolName, "未知工具"),
+	)
+	res := showMessageBox(tr.hwnd, prompt, "Antigravity Watchdog — 忽略对话提醒", mbYesNo|mbIconWarning|mbSetForeground)
+	if res != idYes {
+		return
+	}
+	tr.applyAlertPrefUpdate("设置忽略对话失败", ipc.AlertPrefUpdate{
+		Action:         "ignore_conv",
+		ConversationID: toast.convID,
+		Label:          convLabel,
+	})
+}
+
 func formatIPCActionError(prefix string, callErr error, replyErr string) string {
 	switch {
 	case callErr != nil:
@@ -1742,6 +2064,8 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 			switch event {
 			case wmRButtonUp, wmLButtonUp, wmLButtonDblClk, wmContextMenu:
 				tr.showContextMenu()
+			case ninBalloonUserClick:
+				tr.handleBalloonClick()
 			}
 			return 0
 		case wmAppNotify:

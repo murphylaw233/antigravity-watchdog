@@ -39,12 +39,32 @@ func (s GlobalState) Valid() bool {
 type InFlightConversation struct {
 	StartedAt      string `json:"started_at"`
 	TranscriptPath string `json:"transcript_path"`
+	Label          string `json:"label,omitempty"`
 }
 
 // PausedConversation tracks a conversation paused by Domain C behavioral guardrails.
 type PausedConversation struct {
 	Reason   string `json:"reason"`
 	PausedAt string `json:"paused_at"`
+	Label    string `json:"label,omitempty"`
+}
+
+// AlertPreferences stores runtime mute and ignore rules for Domain C behavioral alerts.
+// Global network/auth/quota circuit-breaker alerts are never muted.
+type AlertPreferences struct {
+	MuteBehaviorAlerts   bool              `json:"mute_behavior_alerts,omitempty"`
+	IgnoredTools         []string          `json:"ignored_tools,omitempty"`
+	IgnoredConversations map[string]string `json:"ignored_conversations,omitempty"`
+}
+
+// ToolAlertSummary identifies the most recent repeat-tool alert for tray quick-ignore actions.
+type ToolAlertSummary struct {
+	ConversationID string `json:"conversation_id,omitempty"`
+	Label          string `json:"label,omitempty"`
+	ToolName       string `json:"tool_name,omitempty"`
+	Count          int    `json:"count,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	At             string `json:"at,omitempty"`
 }
 
 // ConversationOverride stores per-conversation budget extensions and no-progress resets.
@@ -78,6 +98,8 @@ type State struct {
 	InFlightConversations map[string]InFlightConversation `json:"in_flight_conversations"`
 	PausedConversations   map[string]PausedConversation   `json:"paused_conversations"`
 	ConversationOverrides map[string]ConversationOverride `json:"conversation_overrides"`
+	AlertPreferences      AlertPreferences                `json:"alert_preferences,omitempty"`
+	LastToolAlert         *ToolAlertSummary               `json:"last_tool_alert,omitempty"`
 	RecentFaults          []FaultRecord                   `json:"recent_faults"`
 	UpdatedAt             string                          `json:"updated_at"`
 }

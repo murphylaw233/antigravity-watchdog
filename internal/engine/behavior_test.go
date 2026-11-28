@@ -37,39 +37,105 @@ func TestBehaviorRepeatToolAndActiveClock(t *testing.T) {
 		}
 	})
 
-	t.Run("repeat_tool_warn_60s_and_force_ask_120s_windows", func(t *testing.T) {
+	t.Run("repeat_tool_default_10_and_multiples_300s_window", func(t *testing.T) {
 		g := NewBehaviorGuard(cfg)
 		argsA := map[string]any{"path": "a.go", "StartLine": 1, "EndLine": 50}
 		argsB := map[string]any{"EndLine": 50, "path": "a.go", "StartLine": 1}
 
-		if d := g.OnToolUse("conv-1", "read_file", argsA, t0); d.Action != BehaviorNone {
-			t.Fatalf("call 1 = %+v, want NONE", d)
-		}
-		if d := g.OnToolUse("conv-1", "read_file", argsB, t0.Add(15*time.Second)); d.Action != BehaviorNone {
-			t.Fatalf("call 2 = %+v, want NONE", d)
-		}
-		if d := g.OnToolUse("conv-1", "read_file", argsA, t0.Add(30*time.Second)); d.Action != BehaviorWarn || d.Metric != "repeat_tool" {
-			t.Fatalf("call 3 = %+v, want WARN (repeat_tool)", d)
-		}
-		if d := g.OnToolUse("conv-1", "read_file", argsB, t0.Add(45*time.Second)); d.Action != BehaviorWarn {
-			t.Fatalf("call 4 = %+v, want WARN", d)
-		}
-		if d := g.OnToolUse("conv-1", "read_file", argsA, t0.Add(90*time.Second)); d.Action != BehaviorForceAsk || d.Metric != "repeat_tool" {
-			t.Fatalf("call 5 = %+v, want FORCE_ASK (repeat_tool)", d)
-		}
-
-		// After 120s slides past all earlier calls, count resets cleanly.
-		if d := g.OnToolUse("conv-1", "read_file", argsA, t0.Add(220*time.Second)); d.Action != BehaviorNone {
-			t.Fatalf("call after 120s window expiry = %+v, want NONE", d)
-		}
-
-		// Calls spaced 50s apart: 3rd at 100s has only 2 within 60s -> no warn; 4th at 150s has 3 within 120s -> no ask.
-		g2 := NewBehaviorGuard(cfg)
-		for i, offset := range []time.Duration{0, 50 * time.Second, 100 * time.Second, 150 * time.Second} {
-			d := g2.OnToolUse("conv-spacing", "read_file", argsA, t0.Add(offset))
-			if d.Action != BehaviorNone {
-				t.Fatalf("spaced call #%d at +%s got %+v, want NONE", i+1, offset, d)
+		// Calls 1..9 -> NONE; call 10 -> FORCE_ASK(Count=10); calls 11..19 -> NONE; call 20 -> FORCE_ASK(Count=20);
+		// calls 21..29 -> NONE; call 30 -> FORCE_ASK(Count=30).
+		cur := t0
+		for i := 1; i <= 30; i++ {
+			args := argsA
+			if i%2 == 0 {
+				args = argsB
 			}
+			d := g.OnToolUse("conv-1", "read_file", args, cur)
+			if i == 10 || i == 20 || i == 30 {
+				if d.Action != BehaviorForceAsk || d.Metric != "repeat_tool" || d.Count != i {
+					t.Fatalf("call %d = %+v, want FORCE_ASK (repeat_tool, Count=%d)", i, d, i)
+				}
+			} else if d.Action != BehaviorNone {
+				t.Fatalf("call %d = %+v, want NONE", i, d)
+			}
+			cur = cur.Add(5 * time.Second)
+		}
+
+		// Steady-state sliding window edge case: 1 call every 30s in a 300s window keeps countInWindow==10,
+		// yet calls 11..19 stay NONE and only multiples of 10 fire.
+		gSlide := NewBehaviorGuard(cfg)
+		for i := 1; i <= 25; i++ {
+			ts := t0.Add(time.Duration(i-1) * 30 * time.Second)
+			d := gSlide.OnToolUse("conv-slide", "manage_task", map[string]any{"Action": "list"}, ts)
+			if i == 10 || i == 20 {
+				if d.Action != BehaviorForceAsk || d.Count != i {
+					t.Fatalf("sliding call %d = %+v, want FORCE_ASK Count=%d", i, d, i)
+				}
+			} else if d.Action != BehaviorNone {
+				t.Fatalf("sliding call %d = %+v, want NONE", i, d)
+			}
+		}
+
+		// After >300s slides past all earlier calls, streak resets cleanly.
+		if d := gSlide.OnToolUse("conv-slide", "manage_task", map[string]any{"Action": "list"}, t0.Add(24*30*time.Second+301*time.Second)); d.Action != BehaviorNone {
+			t.Fatalf("call after 300s window expiry = %+v, want NONE", d)
+		}
+
+		// Custom two-tier config: Warn=3 / 60s, Ask=5 / 120s.
+		twoTierCfg := cfg
+		twoTierCfg.RepeatToolWarnCount = 3
+		twoTierCfg.RepeatToolWarnWindowSec = 60
+		twoTierCfg.RepeatToolAskCount = 5
+		twoTierCfg.RepeatToolAskWindowSec = 120
+		gTier := NewBehaviorGuard(twoTierCfg)
+		for i := 1; i <= 10; i++ {
+			d := gTier.OnToolUse("conv-tier", "read_file", argsA, t0.Add(time.Duration(i)*5*time.Second))
+			switch i {
+			case 3:
+				if d.Action != BehaviorWarn || d.Count != 3 {
+					t.Fatalf("tier call %d = %+v, want WARN Count=3", i, d)
+				}
+			case 5, 10:
+				if d.Action != BehaviorForceAsk || d.Count != i {
+					t.Fatalf("tier call %d = %+v, want FORCE_ASK Count=%d", i, d, i)
+				}
+			default:
+				if d.Action != BehaviorNone {
+					t.Fatalf("tier call %d = %+v, want NONE", i, d)
+				}
+			}
+		}
+	})
+
+	t.Run("repeat_tool_ignores_still_update_progress", func(t *testing.T) {
+		ignoreCfg := cfg
+		ignoreCfg.IgnoredRepeatTools = []string{"Manage_Task"}
+		g := NewBehaviorGuard(ignoreCfg)
+
+		// Config ignored tool (case-insensitive) never fires repeat_tool.
+		for i := 1; i <= 15; i++ {
+			if d := g.OnToolUse("conv-ig-cfg", "manage_task", map[string]any{"Action": "list"}, t0.Add(time.Duration(i)*time.Second)); d.Action != BehaviorNone {
+				t.Fatalf("config-ignored tool call %d = %+v, want NONE", i, d)
+			}
+		}
+
+		// Runtime ignored tool & runtime ignored conversation ID.
+		g.SetRuntimeIgnores([]string{"read_file"}, map[string]string{"conv-ig-runtime": "ignored label"})
+		for i := 1; i <= 15; i++ {
+			if d := g.OnToolUse("conv-normal", "read_file", map[string]any{"p": "x"}, t0.Add(time.Duration(i)*time.Second)); d.Action != BehaviorNone {
+				t.Fatalf("runtime-ignored tool call %d = %+v, want NONE", i, d)
+			}
+		}
+		// Progress tracking must still reset no_progress for an ignored conversation!
+		g.OnInvocationStart("conv-ig-runtime", t0)
+		g.OnInvocationStop("conv-ig-runtime", t0.Add(20*time.Minute))
+		if d := g.OnToolUse("conv-ig-runtime", "edit_file", map[string]any{"p": "x.go"}, t0.Add(21*time.Minute)); d.Action != BehaviorNone {
+			t.Fatalf("ignored conv edit_file call = %+v, want NONE", d)
+		}
+		g.OnInvocationStart("conv-ig-runtime", t0.Add(22*time.Minute))
+		g.OnInvocationStop("conv-ig-runtime", t0.Add(30*time.Minute))
+		if decs := g.Tick(t0.Add(30 * time.Minute)); decs["conv-ig-runtime"].Action == BehaviorPause {
+			t.Fatalf("edit_file on ignored conv should still reset no_progress, got %+v", decs)
 		}
 	})
 

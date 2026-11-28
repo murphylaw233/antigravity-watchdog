@@ -133,7 +133,7 @@ func TestBuildTrayMenuModelAllStates(t *testing.T) {
 		if !subItem.Enabled || len(subItem.Children) != 2 {
 			t.Fatalf("expected enabled submenu with 2 children, got %+v", subItem)
 		}
-		action, convID := resolveMenuCommand(model, subItem.Children[0].ID)
+		action, convID, _ := resolveMenuCommand(model, subItem.Children[0].ID)
 		if action != "resume_conversation" || convID != "conv-a" {
 			t.Fatalf("resolveMenuCommand(%d) = (%q, %q), want (resume_conversation, conv-a)", subItem.Children[0].ID, action, convID)
 		}
@@ -684,17 +684,22 @@ func TestServiceTrayModeRelaysBehaviorAlertsOverOpStatus(t *testing.T) {
 		t.Fatalf("expected 0 toasts on initial NORMAL sync, got %+v", initial)
 	}
 
-	// Trigger Domain C BehaviorWarn (repeat_tool 3x) and BehaviorForceAsk (5x).
+	// Trigger Domain C BehaviorForceAsk (10x repeat_tool).
 	coord.HandleHookEvent(ipc.Message{
-		Op:   ipc.OpHookEvent,
-		Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-tray-alerts"},
+		Op: ipc.OpHookEvent,
+		Hook: &ipc.HookPayload{
+			HookEventName:  "PreInvocation",
+			ConversationID: "conv-tray-alerts-1234",
+			WorkspacePaths: []string{`D:\Work\AlphaApp`},
+			LastUserInput:  "运行构建并轮询",
+		},
 	})
-	for i := 1; i <= 5; i++ {
+	for i := 1; i <= 10; i++ {
 		coord.HandleHookEvent(ipc.Message{
 			Op: ipc.OpHookEvent,
 			Hook: &ipc.HookPayload{
 				HookEventName:  "PreToolUse",
-				ConversationID: "conv-tray-alerts",
+				ConversationID: "conv-tray-alerts-1234",
 				ToolCall:       &ipc.ToolCall{Name: "read_file", Args: map[string]any{"path": "a.go"}},
 			},
 		})
@@ -702,12 +707,25 @@ func TestServiceTrayModeRelaysBehaviorAlertsOverOpStatus(t *testing.T) {
 
 	tr.refreshStatusOnce(true)
 	gotAlerts := sink.drain()
-	if len(gotAlerts) != 3 {
-		t.Fatalf("expected 3 relayed Domain C toasts (2x BehaviorWarn + 1x BehaviorForceAsk), got %+v", gotAlerts)
+	if len(gotAlerts) != 1 {
+		t.Fatalf("expected 1 relayed Domain C toast (at 10x), got %+v", gotAlerts)
 	}
-	if gotAlerts[0].title != "Watchdog 工具调用预警" || gotAlerts[2].title != "Watchdog 重复工具调用确认" {
-		t.Fatalf("unexpected relayed toast titles: %+v", gotAlerts)
+	if gotAlerts[0].title != "Watchdog 重复工具调用确认" ||
+		!strings.Contains(gotAlerts[0].body, "AlphaApp") ||
+		!strings.Contains(gotAlerts[0].body, "运行构建并轮询") {
+		t.Fatalf("unexpected relayed toast: %+v", gotAlerts[0])
 	}
+
+	// Verify LastToolAlert & lastShownToast metadata in trayRuntime.
+	tr.mu.Lock()
+	lastToast := tr.lastShownToast
+	lastTool := tr.currentState.LastToolAlert
+	tr.mu.Unlock()
+	if lastTool == nil || lastTool.ToolName != "read_file" || lastTool.ConversationID != "conv-tray-alerts-1234" {
+		t.Fatalf("expected LastToolAlert metadata, got %+v", lastTool)
+	}
+	// Note sink is backed directly into tr.toastSink without flushToasts HWND loop, so verify pending state's AlertMetadata instead.
+	_ = lastToast
 
 	// Repeated poll without new alerts must not replay.
 	tr.refreshStatusOnce(true)
@@ -723,5 +741,80 @@ func TestServiceTrayModeRelaysBehaviorAlertsOverOpStatus(t *testing.T) {
 	tripToasts := sink.drain()
 	if len(tripToasts) != 1 || !strings.Contains(tripToasts[0].title, "已全局熔断") {
 		t.Fatalf("expected exactly 1 TRIPPED toast (no state-diff duplicate), got %+v", tripToasts)
+	}
+}
+
+func TestBuildTrayMenuModelAlertPrefsSubmenuAndLabels(t *testing.T) {
+	st := state.Default()
+	st.PausedConversations["conv-full-12345678"] = state.PausedConversation{
+		Reason:   "BUDGET_EXCEEDED",
+		PausedAt: "2026-11-28T15:00:00Z",
+		Label:    "[SampleProj] 构建检查 (#conv-ful)",
+	}
+	st.AlertPreferences = state.AlertPreferences{
+		MuteBehaviorAlerts: true,
+		IgnoredTools:       []string{"read_file"},
+		IgnoredConversations: map[string]string{
+			"conv-ig-1": "[WebApp] 启动预览 (#conv-ig-)",
+		},
+	}
+	st.LastToolAlert = &state.ToolAlertSummary{
+		ConversationID: "conv-recent-9999",
+		Label:          "[Alpha] 等待任务 (#conv-rec)",
+		ToolName:       "manage_task",
+		Count:          10,
+	}
+
+	model := BuildTrayMenuModel(st, true, true, time.Now(), "", 0)
+
+	// Paused submenu item uses human-readable Label.
+	pausedSub := findMenuItem(t, model.Items, TrayItemSubmenu)
+	if len(pausedSub.Children) != 1 || !strings.Contains(pausedSub.Children[0].Text, "[SampleProj] 构建检查") {
+		t.Fatalf("expected paused submenu item with Label, got %+v", pausedSub.Children)
+	}
+
+	// Alert preferences submenu is present with muted + ignored counts.
+	var alertSub TrayMenuItem
+	for _, it := range model.Items {
+		if it.Kind == TrayItemSubmenu && strings.Contains(it.Text, "提示与忽略设置") {
+			alertSub = it
+			break
+		}
+	}
+	if !alertSub.Enabled || !strings.Contains(alertSub.Text, "已静音") || !strings.Contains(alertSub.Text, "已忽略 2 项") {
+		t.Fatalf("unexpected alertSub title/enabled: %+v", alertSub)
+	}
+
+	// Toggle mute item checked.
+	action, _, _ := resolveMenuCommand(model, cmdIDToggleMute)
+	if action != "toggle_mute" {
+		t.Fatalf("resolve cmdIDToggleMute = %q", action)
+	}
+	if !alertSub.Children[0].Checked {
+		t.Fatalf("expected cmdIDToggleMute checked when MuteBehaviorAlerts=true")
+	}
+
+	// Ignore recent tool & conv resolve properly.
+	action, _, target := resolveMenuCommand(model, cmdIDIgnoreLastTool)
+	if action != "ignore_last_tool" || target != "manage_task" {
+		t.Fatalf("resolve cmdIDIgnoreLastTool = (%q, %q)", action, target)
+	}
+	action, cid, target := resolveMenuCommand(model, cmdIDIgnoreLastConv)
+	if action != "ignore_last_conv" || cid != "conv-recent-9999" || !strings.Contains(target, "Alpha") {
+		t.Fatalf("resolve cmdIDIgnoreLastConv = (%q, %q, %q)", action, cid, target)
+	}
+
+	// Unignore tool & conv + clear_all resolve properly.
+	action, _, target = resolveMenuCommand(model, cmdIDUnignoreToolBase)
+	if action != "unignore_tool" || target != "read_file" {
+		t.Fatalf("resolve cmdIDUnignoreToolBase = (%q, %q)", action, target)
+	}
+	action, cid, target = resolveMenuCommand(model, cmdIDUnignoreConvBase)
+	if action != "unignore_conv" || cid != "conv-ig-1" || !strings.Contains(target, "WebApp") {
+		t.Fatalf("resolve cmdIDUnignoreConvBase = (%q, %q, %q)", action, cid, target)
+	}
+	action, _, _ = resolveMenuCommand(model, cmdIDClearIgnores)
+	if action != "clear_ignores" {
+		t.Fatalf("resolve cmdIDClearIgnores = %q", action)
 	}
 }

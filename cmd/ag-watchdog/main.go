@@ -413,7 +413,11 @@ func printHumanStatus(w io.Writer, source string, online bool, st state.State) {
 		sort.Strings(ids)
 		for _, id := range ids {
 			inf := st.InFlightConversations[id]
-			_, _ = fmt.Fprintf(w, "  - %s (started=%s)\n", id, inf.StartedAt)
+			if inf.Label != "" {
+				_, _ = fmt.Fprintf(w, "  - %s %s (started=%s)\n", id, inf.Label, inf.StartedAt)
+			} else {
+				_, _ = fmt.Fprintf(w, "  - %s (started=%s)\n", id, inf.StartedAt)
+			}
 		}
 	}
 	_, _ = fmt.Fprintf(w, "Paused:       %d\n", len(st.PausedConversations))
@@ -425,8 +429,21 @@ func printHumanStatus(w io.Writer, source string, online bool, st state.State) {
 		sort.Strings(ids)
 		for _, id := range ids {
 			p := st.PausedConversations[id]
-			_, _ = fmt.Fprintf(w, "  - %s (reason=%s paused_at=%s)\n", id, p.Reason, p.PausedAt)
+			if p.Label != "" {
+				_, _ = fmt.Fprintf(w, "  - %s %s (reason=%s paused_at=%s)\n", id, p.Label, p.Reason, p.PausedAt)
+			} else {
+				_, _ = fmt.Fprintf(w, "  - %s (reason=%s paused_at=%s)\n", id, p.Reason, p.PausedAt)
+			}
 		}
+	}
+	if st.AlertPreferences.MuteBehaviorAlerts ||
+		len(st.AlertPreferences.IgnoredTools) > 0 ||
+		len(st.AlertPreferences.IgnoredConversations) > 0 {
+		_, _ = fmt.Fprintf(w, "AlertPrefs:   mute=%v ignored_tools=%v ignored_convs=%d\n",
+			st.AlertPreferences.MuteBehaviorAlerts,
+			st.AlertPreferences.IgnoredTools,
+			len(st.AlertPreferences.IgnoredConversations),
+		)
 	}
 	_, _ = fmt.Fprintf(w, "RecentFaults: %d\n", len(st.RecentFaults))
 	_, _ = fmt.Fprintf(w, "UpdatedAt:    %s\n", st.UpdatedAt)

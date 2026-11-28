@@ -74,10 +74,10 @@ func TestConfigDefaultMatchesSpec(t *testing.T) {
 	if !bg.Enabled {
 		t.Errorf("expected behavior_guard.enabled=true")
 	}
-	if bg.RepeatToolWarnCount != 3 || bg.RepeatToolWarnWindowSec != 60 {
+	if bg.RepeatToolWarnCount != 0 || bg.RepeatToolWarnWindowSec != 60 {
 		t.Errorf("unexpected repeat tool warn config: %+v", bg)
 	}
-	if bg.RepeatToolAskCount != 5 || bg.RepeatToolAskWindowSec != 120 {
+	if bg.RepeatToolAskCount != 10 || bg.RepeatToolAskWindowSec != 300 {
 		t.Errorf("unexpected repeat tool ask config: %+v", bg)
 	}
 	if bg.NoProgressWarnMin != 15 || bg.NoProgressPauseMin != 25 {
@@ -103,6 +103,7 @@ func TestConfigSaveAtomicAndLoadRoundTrip(t *testing.T) {
 
 	want := Default(`C:\Users\alice`, "S-1-5-21-1000")
 	want.NetworkBreaker.ShortWindowMaxFaults = 3
+	want.BehaviorGuard.IgnoredRepeatTools = []string{"manage_task", "read_file"}
 	if err := SaveAtomic(path, want); err != nil {
 		t.Fatalf("SaveAtomic failed: %v", err)
 	}
@@ -113,6 +114,11 @@ func TestConfigSaveAtomicAndLoadRoundTrip(t *testing.T) {
 	}
 	if got.NetworkBreaker.ShortWindowMaxFaults != 3 {
 		t.Fatalf("expected short_window_max_faults=3, got %d", got.NetworkBreaker.ShortWindowMaxFaults)
+	}
+	if len(got.BehaviorGuard.IgnoredRepeatTools) != 2 ||
+		got.BehaviorGuard.IgnoredRepeatTools[0] != "manage_task" ||
+		got.BehaviorGuard.IgnoredRepeatTools[1] != "read_file" {
+		t.Fatalf("unexpected ignored_repeat_tools after round-trip: %+v", got.BehaviorGuard.IgnoredRepeatTools)
 	}
 	if got.UserSID != want.UserSID || got.GeminiRoot != want.GeminiRoot {
 		t.Fatalf("round-trip mismatch: got %+v, want %+v", got, want)

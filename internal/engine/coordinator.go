@@ -107,6 +107,11 @@ type CoordinatorDeps struct {
 	BootTime time.Time
 }
 
+type convMeta struct {
+	Workspace     string
+	LastUserInput string
+}
+
 type inFlightEntry struct {
 	startedAt         time.Time
 	lastLeaseAt       time.Time
@@ -143,6 +148,7 @@ type Coordinator struct {
 	paused             map[string]state.PausedConversation
 	lastStepIndex      map[string]int
 	convTranscriptPath map[string]string
+	convMeta           map[string]convMeta
 
 	lastActivityAt            time.Time
 	lastTailerScan            time.Time
@@ -167,8 +173,10 @@ type Coordinator struct {
 	lastIncidentPath  string
 	lastIncident      *state.Incident
 
-	nextAlertID uint64
-	alertRing   []ipc.ToastAlert
+	alertPrefs    state.AlertPreferences
+	lastToolAlert *state.ToolAlertSummary
+	nextAlertID   uint64
+	alertRing     []ipc.ToastAlert
 }
 
 // NewCoordinator constructs a Coordinator, restores any persisted state.json without
@@ -239,6 +247,7 @@ func NewCoordinator(cfg config.Config, dataDir string, deps CoordinatorDeps) (*C
 		paused:             make(map[string]state.PausedConversation),
 		lastStepIndex:      make(map[string]int),
 		convTranscriptPath: make(map[string]string),
+		convMeta:           make(map[string]convMeta),
 	}
 
 	if err := c.restoreInitialState(); err != nil {
@@ -261,6 +270,9 @@ func (c *Coordinator) restoreInitialState() error {
 	c.breaker.RestoreState(st)
 	c.behavior.LoadOverrides(st.ConversationOverrides)
 	c.behavior.LoadPaused(st.PausedConversations)
+	c.alertPrefs = cloneAlertPrefs(st.AlertPreferences)
+	c.lastToolAlert = cloneToolAlert(st.LastToolAlert)
+	c.behavior.SetRuntimeIgnores(c.alertPrefs.IgnoredTools, c.alertPrefs.IgnoredConversations)
 
 	for convID, p := range st.PausedConversations {
 		c.paused[convID] = p
@@ -324,7 +336,7 @@ func (c *Coordinator) HandleIPC(msg ipc.Message) ipc.Reply {
 		c.HandleProbeReport(*msg.Probe)
 		st := c.StateSnapshot()
 		return ipc.Reply{OK: true, State: &st}
-	case ipc.OpStatus, ipc.OpTrip, ipc.OpUnlock, ipc.OpResumeConversation:
+	case ipc.OpStatus, ipc.OpTrip, ipc.OpUnlock, ipc.OpResumeConversation, ipc.OpUpdateAlertPrefs:
 		return c.HandleControl(msg)
 	default:
 		return ipc.Reply{OK: false, Error: fmt.Sprintf("unknown op %q", msg.Op)}
@@ -343,6 +355,9 @@ func (c *Coordinator) HandleHookEvent(msg ipc.Message) ipc.Reply {
 	now := normalizeTime(c.nowFn())
 	h := msg.Hook
 	convID := strings.TrimSpace(h.ConversationID)
+	if convID != "" {
+		c.recordConvMetaLocked(convID, h)
+	}
 
 	if h.TranscriptPath != "" {
 		c.tailer.RegisterFile(convID, h.TranscriptPath)
@@ -406,7 +421,11 @@ func (c *Coordinator) handlePreInvocationLocked(convID, transcriptPath string, n
 			return c.pausedTerminateReply(dec.Reason)
 		}
 		if dec.Action == BehaviorWarn {
-			c.notifyToastLocked(now, ToastLevelWarn, "Watchdog 行为护栏预警", fmt.Sprintf("会话 %s：%s", convID, dec.Reason))
+			if c.alertPrefs.MuteBehaviorAlerts {
+				c.appendLogLocked(now, "INFO", fmt.Sprintf("MUTED behavior_warn conv_id=%q metric=%s reason=%q", convID, dec.Metric, dec.Reason))
+			} else {
+				c.notifyToastLocked(now, ToastLevelWarn, "Watchdog 行为护栏预警", fmt.Sprintf("%s\n%s", c.formatConvLabelLocked(convID), dec.Reason))
+			}
 		}
 
 		wasEmpty := len(c.inFlight) == 0
@@ -478,15 +497,43 @@ func (c *Coordinator) handlePreToolUseLocked(convID string, tc *ipc.ToolCall, no
 		if tc != nil {
 			dec := c.behavior.OnToolUse(convID, tc.Name, tc.Args, now)
 			switch dec.Action {
-			case BehaviorForceAsk:
-				c.notifyToastLocked(now, ToastLevelWarn, "Watchdog 重复工具调用确认", dec.Reason)
-				return ipc.Reply{
-					OK:       true,
-					Decision: ipc.DecisionForceAsk,
-					Reason:   dec.Reason,
+			case BehaviorForceAsk, BehaviorWarn:
+				if c.alertPrefs.MuteBehaviorAlerts {
+					c.appendLogLocked(now, "INFO", fmt.Sprintf("MUTED repeat_tool conv_id=%q tool=%q count=%d", convID, tc.Name, dec.Count))
+					return ipc.Reply{OK: true, Decision: ipc.DecisionAllow}
 				}
-			case BehaviorWarn:
-				c.notifyToastLocked(now, ToastLevelWarn, "Watchdog 工具调用预警", dec.Reason)
+				label := c.formatConvLabelLocked(convID)
+				menuLabel := c.formatConvMenuLabelLocked(convID)
+				c.lastToolAlert = &state.ToolAlertSummary{
+					ConversationID: convID,
+					Label:          menuLabel,
+					ToolName:       tc.Name,
+					Count:          dec.Count,
+					Reason:         dec.Reason,
+					At:             now.UTC().Format(time.RFC3339),
+				}
+				c.saveStateLocked(now)
+				c.appendLogLocked(now, "WARN", fmt.Sprintf("REPEAT_TOOL action=%s conv_id=%q label=%q tool=%q count=%d reason=%q", dec.Action, convID, menuLabel, tc.Name, dec.Count, dec.Reason))
+				title := "Watchdog 工具调用预警"
+				if dec.Action == BehaviorForceAsk {
+					title = "Watchdog 重复工具调用确认"
+				}
+				c.notifyAlertLocked(now, ipc.ToastAlert{
+					Level:          ToastLevelWarn,
+					Title:          title,
+					Body:           fmt.Sprintf("%s\n%s", label, dec.Reason),
+					Metric:         dec.Metric,
+					ConversationID: convID,
+					ConvLabel:      menuLabel,
+					ToolName:       tc.Name,
+				})
+				if dec.Action == BehaviorForceAsk {
+					return ipc.Reply{
+						OK:       true,
+						Decision: ipc.DecisionForceAsk,
+						Reason:   fmt.Sprintf("[Watchdog] %s（%s）", dec.Reason, label),
+					}
+				}
 			}
 		}
 	}
@@ -600,6 +647,9 @@ func (c *Coordinator) HandleControl(msg ipc.Message) ipc.Reply {
 	case ipc.OpResumeConversation:
 		return c.handleResumeConversationLocked(msg.ConversationID, msg.GrantExtraBudget, now)
 
+	case ipc.OpUpdateAlertPrefs:
+		return c.handleUpdateAlertPrefsLocked(msg.AlertPref, now)
+
 	default:
 		return ipc.Reply{OK: false, Error: fmt.Sprintf("unsupported control op %q", msg.Op)}
 	}
@@ -712,7 +762,7 @@ func (c *Coordinator) handleResumeConversationLocked(convIDRaw string, grantExtr
 	delete(c.paused, convID)
 	c.saveStateLocked(now)
 	c.appendLogLocked(now, "AUDIT", fmt.Sprintf("RESUME_CONVERSATION conv_id=%q grant_extra=%v", convID, grantExtra))
-	c.notifyToastLocked(now, ToastLevelInfo, "Watchdog 已恢复会话", fmt.Sprintf("会话 %s 已解除暂停（追加预算：%v）", convID, grantExtra))
+	c.notifyToastLocked(now, ToastLevelInfo, "Watchdog 已恢复会话", fmt.Sprintf("%s 已解除暂停（追加预算：%v）", c.formatConvLabelLocked(convID), grantExtra))
 
 	st := c.buildStateLocked(now)
 	return ipc.Reply{OK: true, State: &st}
@@ -903,18 +953,25 @@ func (c *Coordinator) handleBehaviorDecisionLocked(convID string, dec BehaviorDe
 		}
 		c.pauseConversationLocked(convID, dec.Reason, now)
 	case BehaviorWarn:
-		c.notifyToastLocked(now, ToastLevelWarn, "Watchdog 行为护栏预警", fmt.Sprintf("会话 %s：%s", convID, dec.Reason))
+		if c.alertPrefs.MuteBehaviorAlerts {
+			c.appendLogLocked(now, "INFO", fmt.Sprintf("MUTED behavior_warn conv_id=%q metric=%s reason=%q", convID, dec.Metric, dec.Reason))
+		} else {
+			c.notifyToastLocked(now, ToastLevelWarn, "Watchdog 行为护栏预警", fmt.Sprintf("%s\n%s", c.formatConvLabelLocked(convID), dec.Reason))
+		}
 	}
 }
 
 func (c *Coordinator) pauseConversationLocked(convID, reason string, now time.Time) {
+	label := c.formatConvLabelLocked(convID)
+	menuLabel := c.formatConvMenuLabelLocked(convID)
 	c.paused[convID] = state.PausedConversation{
 		Reason:   reason,
 		PausedAt: now.UTC().Format(time.RFC3339),
+		Label:    menuLabel,
 	}
 	c.saveStateLocked(now)
-	c.appendLogLocked(now, "WARN", fmt.Sprintf("PAUSED conversation %q: %s", convID, reason))
-	c.notifyToastLocked(now, ToastLevelWarn, "Watchdog 单任务保护暂停", fmt.Sprintf("会话 %s 已暂停：%s", convID, reason))
+	c.appendLogLocked(now, "WARN", fmt.Sprintf("PAUSED conversation %q (%s): %s", convID, menuLabel, reason))
+	c.notifyToastLocked(now, ToastLevelWarn, "Watchdog 单任务保护暂停", fmt.Sprintf("%s 已暂停：%s", label, reason))
 }
 
 func (c *Coordinator) tickProcNetLocked(now time.Time) {
@@ -1343,11 +1400,17 @@ func (c *Coordinator) buildStateLocked(now time.Time) state.State {
 		inFlight[convID] = state.InFlightConversation{
 			StartedAt:      inf.startedAt.UTC().Format(time.RFC3339),
 			TranscriptPath: inf.transcriptPath,
+			Label:          c.formatConvMenuLabelLocked(convID),
 		}
 	}
 
 	paused := make(map[string]state.PausedConversation, len(c.paused))
 	for convID, p := range c.paused {
+		if strings.TrimSpace(p.Label) == "" {
+			if lbl := c.formatConvMenuLabelLocked(convID); lbl != "" && lbl != shortConvID(convID) {
+				p.Label = lbl
+			}
+		}
 		paused[convID] = p
 	}
 
@@ -1370,6 +1433,8 @@ func (c *Coordinator) buildStateLocked(now time.Time) state.State {
 		InFlightConversations: inFlight,
 		PausedConversations:   paused,
 		ConversationOverrides: c.behavior.Overrides(),
+		AlertPreferences:      cloneAlertPrefs(c.alertPrefs),
+		LastToolAlert:         cloneToolAlert(c.lastToolAlert),
 		RecentFaults:          faults,
 		UpdatedAt:             now.UTC().Format(time.RFC3339),
 	}
@@ -1392,19 +1457,245 @@ func (c *Coordinator) pausedTerminateReply(reason string) ipc.Reply {
 }
 
 func (c *Coordinator) notifyToastLocked(now time.Time, level, title, body string) {
+	c.notifyAlertLocked(now, ipc.ToastAlert{
+		Level: level,
+		Title: title,
+		Body:  body,
+	})
+}
+
+func (c *Coordinator) notifyAlertLocked(now time.Time, alert ipc.ToastAlert) {
 	c.nextAlertID++
-	alert := ipc.ToastAlert{
-		ID:        c.nextAlertID,
-		Level:     level,
-		Title:     title,
-		Body:      body,
-		CreatedAt: normalizeTime(now).UTC().Format(time.RFC3339),
-	}
+	alert.ID = c.nextAlertID
+	alert.CreatedAt = normalizeTime(now).UTC().Format(time.RFC3339)
 	if len(c.alertRing) >= maxAlertRingSize {
 		c.alertRing = append(c.alertRing[:0], c.alertRing[1:]...)
 	}
 	c.alertRing = append(c.alertRing, alert)
-	c.notifier.NotifyToast(level, title, body)
+	c.notifier.NotifyToast(alert.Level, alert.Title, alert.Body)
+}
+
+func (c *Coordinator) handleUpdateAlertPrefsLocked(upd *ipc.AlertPrefUpdate, now time.Time) ipc.Reply {
+	if upd == nil {
+		return ipc.Reply{OK: false, Error: "missing alert_pref payload"}
+	}
+
+	action := strings.TrimSpace(upd.Action)
+	switch action {
+	case "toggle_mute":
+		c.alertPrefs.MuteBehaviorAlerts = !c.alertPrefs.MuteBehaviorAlerts
+	case "set_mute":
+		c.alertPrefs.MuteBehaviorAlerts = upd.Mute
+	case "ignore_tool":
+		tool := strings.TrimSpace(upd.ToolName)
+		if tool == "" {
+			return ipc.Reply{OK: false, Error: "tool_name must not be empty"}
+		}
+		if !containsIgnoreCase(c.alertPrefs.IgnoredTools, tool) {
+			c.alertPrefs.IgnoredTools = append(c.alertPrefs.IgnoredTools, tool)
+			sort.Slice(c.alertPrefs.IgnoredTools, func(i, j int) bool {
+				return strings.ToLower(c.alertPrefs.IgnoredTools[i]) < strings.ToLower(c.alertPrefs.IgnoredTools[j])
+			})
+		}
+	case "unignore_tool":
+		tool := strings.TrimSpace(upd.ToolName)
+		if tool == "" {
+			return ipc.Reply{OK: false, Error: "tool_name must not be empty"}
+		}
+		filtered := c.alertPrefs.IgnoredTools[:0]
+		for _, item := range c.alertPrefs.IgnoredTools {
+			if !strings.EqualFold(strings.TrimSpace(item), tool) {
+				filtered = append(filtered, item)
+			}
+		}
+		if len(filtered) == 0 {
+			c.alertPrefs.IgnoredTools = nil
+		} else {
+			c.alertPrefs.IgnoredTools = filtered
+		}
+	case "ignore_conv":
+		convID := strings.TrimSpace(upd.ConversationID)
+		if convID == "" {
+			return ipc.Reply{OK: false, Error: "conversation_id must not be empty"}
+		}
+		if c.alertPrefs.IgnoredConversations == nil {
+			c.alertPrefs.IgnoredConversations = make(map[string]string)
+		}
+		label := strings.TrimSpace(upd.Label)
+		if label == "" {
+			label = c.formatConvMenuLabelLocked(convID)
+		}
+		c.alertPrefs.IgnoredConversations[convID] = label
+	case "unignore_conv":
+		convID := strings.TrimSpace(upd.ConversationID)
+		if convID == "" {
+			return ipc.Reply{OK: false, Error: "conversation_id must not be empty"}
+		}
+		delete(c.alertPrefs.IgnoredConversations, convID)
+		if len(c.alertPrefs.IgnoredConversations) == 0 {
+			c.alertPrefs.IgnoredConversations = nil
+		}
+	case "clear_all":
+		c.alertPrefs.MuteBehaviorAlerts = false
+		c.alertPrefs.IgnoredTools = nil
+		c.alertPrefs.IgnoredConversations = nil
+	default:
+		return ipc.Reply{OK: false, Error: fmt.Sprintf("unsupported alert_pref action %q", upd.Action)}
+	}
+
+	c.behavior.SetRuntimeIgnores(c.alertPrefs.IgnoredTools, c.alertPrefs.IgnoredConversations)
+	c.saveStateLocked(now)
+	c.appendLogLocked(now, "AUDIT", fmt.Sprintf(
+		"ALERT_PREFS action=%q mute=%v ignored_tools=%d ignored_convs=%d",
+		action, c.alertPrefs.MuteBehaviorAlerts, len(c.alertPrefs.IgnoredTools), len(c.alertPrefs.IgnoredConversations),
+	))
+
+	st := c.buildStateLocked(now)
+	return ipc.Reply{OK: true, State: &st}
+}
+
+func (c *Coordinator) recordConvMetaLocked(convID string, h *ipc.HookPayload) {
+	if convID == "" || h == nil {
+		return
+	}
+	meta := c.convMeta[convID]
+	var ws string
+	for _, p := range h.WorkspacePaths {
+		if ws = workspaceBaseName(p); ws != "" {
+			break
+		}
+	}
+	if ws == "" {
+		ws = workspaceBaseName(h.Cwd)
+	}
+	if ws != "" {
+		meta.Workspace = ws
+	}
+	if inp := sanitizeSnippet(h.LastUserInput, 28); inp != "" {
+		meta.LastUserInput = inp
+	}
+	if meta.Workspace != "" || meta.LastUserInput != "" {
+		c.convMeta[convID] = meta
+	}
+}
+
+func (c *Coordinator) formatConvLabelLocked(convID string) string {
+	shortID := shortConvID(convID)
+	meta := c.convMeta[convID]
+	ws := strings.TrimSpace(meta.Workspace)
+	inp := strings.TrimSpace(meta.LastUserInput)
+	switch {
+	case ws != "" && inp != "":
+		return fmt.Sprintf("项目：%s｜对话：「%s」(#%s)", ws, truncateRunesStr(inp, 20), shortID)
+	case ws != "":
+		return fmt.Sprintf("项目：%s (#%s)", ws, shortID)
+	case inp != "":
+		return fmt.Sprintf("对话：「%s」(#%s)", truncateRunesStr(inp, 24), shortID)
+	default:
+		return fmt.Sprintf("会话 #%s", shortID)
+	}
+}
+
+func (c *Coordinator) formatConvMenuLabelLocked(convID string) string {
+	shortID := shortConvID(convID)
+	meta := c.convMeta[convID]
+	ws := strings.TrimSpace(meta.Workspace)
+	inp := strings.TrimSpace(meta.LastUserInput)
+	switch {
+	case ws != "" && inp != "":
+		return fmt.Sprintf("[%s] %s (#%s)", ws, truncateRunesStr(inp, 16), shortID)
+	case ws != "":
+		return fmt.Sprintf("[%s] (#%s)", ws, shortID)
+	case inp != "":
+		return fmt.Sprintf("%s (#%s)", truncateRunesStr(inp, 22), shortID)
+	default:
+		return shortID
+	}
+}
+
+func shortConvID(convID string) string {
+	trimmed := strings.TrimSpace(convID)
+	runes := []rune(trimmed)
+	if len(runes) <= 8 {
+		return trimmed
+	}
+	return string(runes[:8])
+}
+
+func workspaceBaseName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = strings.TrimRight(trimmed, `/\`)
+	if trimmed == "" || (len(trimmed) == 2 && trimmed[1] == ':') {
+		return ""
+	}
+	idx := strings.LastIndexAny(trimmed, `/\`)
+	base := trimmed
+	if idx >= 0 {
+		base = trimmed[idx+1:]
+	}
+	base = strings.TrimSpace(base)
+	if len(base) == 2 && base[1] == ':' {
+		return ""
+	}
+	return base
+}
+
+func sanitizeSnippet(raw string, maxRunes int) string {
+	collapsed := strings.Join(strings.Fields(raw), " ")
+	if collapsed == "" {
+		return ""
+	}
+	return truncateRunesStr(collapsed, maxRunes)
+}
+
+func truncateRunesStr(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
+}
+
+func containsIgnoreCase(items []string, target string) bool {
+	for _, item := range items {
+		if strings.EqualFold(strings.TrimSpace(item), strings.TrimSpace(target)) {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneAlertPrefs(src state.AlertPreferences) state.AlertPreferences {
+	out := state.AlertPreferences{
+		MuteBehaviorAlerts: src.MuteBehaviorAlerts,
+	}
+	if len(src.IgnoredTools) > 0 {
+		out.IgnoredTools = append([]string(nil), src.IgnoredTools...)
+	}
+	if len(src.IgnoredConversations) > 0 {
+		out.IgnoredConversations = make(map[string]string, len(src.IgnoredConversations))
+		for k, v := range src.IgnoredConversations {
+			out.IgnoredConversations[k] = v
+		}
+	}
+	return out
+}
+
+func cloneToolAlert(src *state.ToolAlertSummary) *state.ToolAlertSummary {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
 }
 
 func (c *Coordinator) alertsSinceLocked(sinceID uint64) []ipc.ToastAlert {

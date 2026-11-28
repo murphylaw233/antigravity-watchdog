@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,6 +35,7 @@ type BehaviorDecision struct {
 	Action BehaviorAction
 	Reason string
 	Metric string
+	Count  int
 }
 
 type convTracker struct {
@@ -51,10 +53,13 @@ type convTracker struct {
 	pauseReason string
 	pauseMetric string
 
-	toolCalls        map[string][]time.Time
-	seenCmdSinceEdit map[string]bool
-	failedCmds       map[string]bool
-	lastRunCmdFP     string
+	toolCalls          map[string][]time.Time
+	toolStreaks        map[string]int
+	toolLastAskStreak  map[string]int
+	toolLastWarnStreak map[string]int
+	seenCmdSinceEdit   map[string]bool
+	failedCmds         map[string]bool
+	lastRunCmdFP       string
 
 	warnedTick map[string]bool
 	override   state.ConversationOverride
@@ -63,17 +68,68 @@ type convTracker struct {
 // BehaviorGuard implements Domain C per-conversation soft behavioral guardrails.
 // It never triggers global WFP network blocking.
 type BehaviorGuard struct {
-	mu    sync.Mutex
-	cfg   config.BehaviorGuardConfig
-	convs map[string]*convTracker
+	mu                  sync.Mutex
+	cfg                 config.BehaviorGuardConfig
+	convs               map[string]*convTracker
+	cfgIgnoredTools     map[string]bool
+	runtimeIgnoredTools map[string]bool
+	runtimeIgnoredConvs map[string]bool
 }
 
 // NewBehaviorGuard creates a BehaviorGuard configured by cfg.
 func NewBehaviorGuard(cfg config.BehaviorGuardConfig) *BehaviorGuard {
-	return &BehaviorGuard{
-		cfg:   cfg,
-		convs: make(map[string]*convTracker),
+	cfgIgnored := make(map[string]bool, len(cfg.IgnoredRepeatTools))
+	for _, tool := range cfg.IgnoredRepeatTools {
+		norm := normalizeToolName(tool)
+		if norm != "" {
+			cfgIgnored[norm] = true
+		}
 	}
+	return &BehaviorGuard{
+		cfg:                 cfg,
+		convs:               make(map[string]*convTracker),
+		cfgIgnoredTools:     cfgIgnored,
+		runtimeIgnoredTools: make(map[string]bool),
+		runtimeIgnoredConvs: make(map[string]bool),
+	}
+}
+
+func normalizeToolName(toolName string) string {
+	return strings.ToLower(strings.TrimSpace(toolName))
+}
+
+// SetRuntimeIgnores replaces the runtime repeat-tool ignore sets from AlertPreferences.
+func (g *BehaviorGuard) SetRuntimeIgnores(tools []string, convs map[string]string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	toolSet := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		norm := normalizeToolName(tool)
+		if norm != "" {
+			toolSet[norm] = true
+		}
+	}
+	convSet := make(map[string]bool, len(convs))
+	for convID := range convs {
+		trimmed := strings.TrimSpace(convID)
+		if trimmed != "" {
+			convSet[trimmed] = true
+		}
+	}
+	g.runtimeIgnoredTools = toolSet
+	g.runtimeIgnoredConvs = convSet
+}
+
+func (g *BehaviorGuard) isRepeatIgnoredLocked(convID, toolName string) bool {
+	if convID != "" && g.runtimeIgnoredConvs[convID] {
+		return true
+	}
+	norm := normalizeToolName(toolName)
+	if norm == "" {
+		return false
+	}
+	return g.cfgIgnoredTools[norm] || g.runtimeIgnoredTools[norm]
 }
 
 // CanonicalToolHash computes a deterministic SHA-256 fingerprint for toolName and args.
@@ -227,6 +283,10 @@ func (g *BehaviorGuard) OnToolUse(convID, toolName string, args map[string]any, 
 	fp := CanonicalToolHash(toolName, args)
 	g.updateProgressLocked(c, toolName, fp, at)
 
+	if g.isRepeatIgnoredLocked(convID, toolName) {
+		return BehaviorDecision{Action: BehaviorNone}
+	}
+
 	askWin := time.Duration(g.cfg.RepeatToolAskWindowSec) * time.Second
 	warnWin := time.Duration(g.cfg.RepeatToolWarnWindowSec) * time.Second
 	maxWin := askWin
@@ -239,21 +299,62 @@ func (g *BehaviorGuard) OnToolUse(convID, toolName string, args map[string]any, 
 		history = append(history, at)
 		c.toolCalls[fp] = history
 
+		if len(history) <= 1 {
+			c.toolStreaks[fp] = 1
+			delete(c.toolLastAskStreak, fp)
+			delete(c.toolLastWarnStreak, fp)
+		} else {
+			c.toolStreaks[fp]++
+		}
+		streak := c.toolStreaks[fp]
+
 		if g.cfg.RepeatToolAskCount > 0 && askWin > 0 {
-			if count := countInWindow(history, at, askWin); count >= g.cfg.RepeatToolAskCount {
-				return BehaviorDecision{
-					Action: BehaviorForceAsk,
-					Reason: fmt.Sprintf("repeated tool %q called %d times in %ds", toolName, count, g.cfg.RepeatToolAskWindowSec),
-					Metric: "repeat_tool",
+			if askWinCount := countInWindow(history, at, askWin); askWinCount >= g.cfg.RepeatToolAskCount {
+				last := c.toolLastAskStreak[fp]
+				if last == 0 {
+					displayCount := askWinCount
+					c.toolStreaks[fp] = displayCount
+					c.toolLastAskStreak[fp] = displayCount
+					return BehaviorDecision{
+						Action: BehaviorForceAsk,
+						Reason: fmt.Sprintf("%d秒内重复调用 %q 已达 %d 次", g.cfg.RepeatToolAskWindowSec, toolName, displayCount),
+						Metric: "repeat_tool",
+						Count:  displayCount,
+					}
 				}
+				if streak-last >= g.cfg.RepeatToolAskCount {
+					c.toolLastAskStreak[fp] = streak
+					return BehaviorDecision{
+						Action: BehaviorForceAsk,
+						Reason: fmt.Sprintf("%d秒内重复调用 %q 已达 %d 次", g.cfg.RepeatToolAskWindowSec, toolName, streak),
+						Metric: "repeat_tool",
+						Count:  streak,
+					}
+				}
+				return BehaviorDecision{Action: BehaviorNone}
 			}
 		}
 		if g.cfg.RepeatToolWarnCount > 0 && warnWin > 0 {
-			if count := countInWindow(history, at, warnWin); count >= g.cfg.RepeatToolWarnCount {
-				return BehaviorDecision{
-					Action: BehaviorWarn,
-					Reason: fmt.Sprintf("repeated tool %q called %d times in %ds", toolName, count, g.cfg.RepeatToolWarnWindowSec),
-					Metric: "repeat_tool",
+			if warnWinCount := countInWindow(history, at, warnWin); warnWinCount >= g.cfg.RepeatToolWarnCount {
+				last := c.toolLastWarnStreak[fp]
+				if last == 0 {
+					displayCount := warnWinCount
+					c.toolLastWarnStreak[fp] = streak
+					return BehaviorDecision{
+						Action: BehaviorWarn,
+						Reason: fmt.Sprintf("%d秒内重复调用 %q 已达 %d 次", g.cfg.RepeatToolWarnWindowSec, toolName, displayCount),
+						Metric: "repeat_tool",
+						Count:  displayCount,
+					}
+				}
+				if streak-last >= g.cfg.RepeatToolWarnCount {
+					c.toolLastWarnStreak[fp] = streak
+					return BehaviorDecision{
+						Action: BehaviorWarn,
+						Reason: fmt.Sprintf("%d秒内重复调用 %q 已达 %d 次", g.cfg.RepeatToolWarnWindowSec, toolName, streak),
+						Metric: "repeat_tool",
+						Count:  streak,
+					}
 				}
 			}
 		}
@@ -387,10 +488,13 @@ func (g *BehaviorGuard) getOrCreateLocked(convID string) *convTracker {
 	c, ok := g.convs[convID]
 	if !ok {
 		c = &convTracker{
-			toolCalls:        make(map[string][]time.Time),
-			seenCmdSinceEdit: make(map[string]bool),
-			failedCmds:       make(map[string]bool),
-			warnedTick:       make(map[string]bool),
+			toolCalls:          make(map[string][]time.Time),
+			toolStreaks:        make(map[string]int),
+			toolLastAskStreak:  make(map[string]int),
+			toolLastWarnStreak: make(map[string]int),
+			seenCmdSinceEdit:   make(map[string]bool),
+			failedCmds:         make(map[string]bool),
+			warnedTick:         make(map[string]bool),
 		}
 		g.convs[convID] = c
 	}
