@@ -1,0 +1,316 @@
+package engine
+
+import (
+	"testing"
+	"time"
+
+	"github.com/murph/antigravity-watchdog/internal/config"
+	"github.com/murph/antigravity-watchdog/internal/state"
+)
+
+func TestBreakerCoalesceAndAttemptBypass(t *testing.T) {
+	cfg := config.Default("", "").NetworkBreaker
+	t0 := time.Date(2026, 11, 24, 8, 0, 0, 0, time.UTC)
+
+	t.Run("transcript_then_probe_coalesces_then_attempt2_bypasses", func(t *testing.T) {
+		b := NewNetworkBreaker(cfg)
+
+		tr1 := b.OnFault(FaultSignal{
+			Source:     ChannelTranscript,
+			Kind:       FaultNetwork,
+			ConvID:     "conv-1",
+			AttemptNum: 1,
+			Message:    "API error (attempt 1): UNAVAILABLE (code 503)",
+			At:         t0,
+		})
+		if tr1.From != state.StateNormal || tr1.To != state.StateDegraded || !tr1.Changed || tr1.Coalesced {
+			t.Fatalf("fault 1 transition = %+v, want NORMAL->DEGRADED changed non-coalesced", tr1)
+		}
+
+		// Channel 3 edge fail 2s later falls inside 10s coalesce window -> coalesced, stays DEGRADED.
+		tr2 := b.OnFault(FaultSignal{
+			Source:  ChannelProbeEdge,
+			Kind:    FaultNetwork,
+			Message: "probe edge fail",
+			At:      t0.Add(2 * time.Second),
+		})
+		if tr2.To != state.StateDegraded || tr2.Changed || !tr2.Coalesced {
+			t.Fatalf("fault 2 transition = %+v, want coalesced DEGRADED", tr2)
+		}
+		if b.State() != state.StateDegraded {
+			t.Fatalf("state after coalesced fault = %s, want DEGRADED", b.State())
+		}
+
+		// Same conversation reports attempt 2 at +6s (still inside 10s coalesce window) -> bypasses & trips.
+		tr3 := b.OnFault(FaultSignal{
+			Source:     ChannelTranscript,
+			Kind:       FaultNetwork,
+			ConvID:     "conv-1",
+			AttemptNum: 2,
+			Message:    "API error (attempt 2): UNAVAILABLE (code 503)",
+			At:         t0.Add(6 * time.Second),
+		})
+		if tr3.From != state.StateDegraded || tr3.To != state.StateTripped || !tr3.Changed || tr3.Coalesced {
+			t.Fatalf("attempt 2 transition = %+v, want DEGRADED->TRIPPED non-coalesced", tr3)
+		}
+		if tr3.Category != CategoryNetworkRecurrence {
+			t.Fatalf("trip category = %q, want %q", tr3.Category, CategoryNetworkRecurrence)
+		}
+		if tr3.TripID == "" {
+			t.Fatal("expected non-empty TripID")
+		}
+		if b.State() != state.StateTripped {
+			t.Fatalf("state = %s, want TRIPPED", b.State())
+		}
+	})
+
+	t.Run("probe_first_then_attempt1_coalesced_then_attempt2_bypasses", func(t *testing.T) {
+		b := NewNetworkBreaker(cfg)
+
+		tr1 := b.OnFault(FaultSignal{
+			Source:  ChannelProbeEdge,
+			Kind:    FaultNetwork,
+			Message: "probe edge fail",
+			At:      t0,
+		})
+		if tr1.To != state.StateDegraded {
+			t.Fatalf("tr1.To = %s, want DEGRADED", tr1.To)
+		}
+
+		// Attempt 1 on conv-2 arrives 2s later: coalesced, yet records conv-2 attempt 1.
+		tr2 := b.OnFault(FaultSignal{
+			Source:     ChannelTranscript,
+			Kind:       FaultNetwork,
+			ConvID:     "conv-2",
+			AttemptNum: 1,
+			Message:    "API error (attempt 1): UNAVAILABLE",
+			At:         t0.Add(2 * time.Second),
+		})
+		if !tr2.Coalesced || tr2.To != state.StateDegraded {
+			t.Fatalf("tr2 = %+v, want coalesced DEGRADED", tr2)
+		}
+
+		// Attempt 2 on conv-2 at +6s strictly increases from 1 -> bypasses coalesce window -> TRIPPED.
+		tr3 := b.OnFault(FaultSignal{
+			Source:     ChannelTranscript,
+			Kind:       FaultNetwork,
+			ConvID:     "conv-2",
+			AttemptNum: 2,
+			Message:    "API error (attempt 2): UNAVAILABLE",
+			At:         t0.Add(6 * time.Second),
+		})
+		if tr3.Coalesced || tr3.To != state.StateTripped || tr3.Category != CategoryNetworkRecurrence {
+			t.Fatalf("tr3 = %+v, want non-coalesced TRIPPED (%s)", tr3, CategoryNetworkRecurrence)
+		}
+	})
+
+	t.Run("non_increasing_attempt_still_coalesces", func(t *testing.T) {
+		customCfg := cfg
+		customCfg.ShortWindowMaxFaults = 3
+		b := NewNetworkBreaker(customCfg)
+
+		b.OnFault(FaultSignal{
+			Source:     ChannelTranscript,
+			Kind:       FaultNetwork,
+			ConvID:     "conv-3",
+			AttemptNum: 2,
+			Message:    "API error (attempt 2)",
+			At:         t0,
+		})
+		// Duplicate attempt 2 (not strictly increasing) within 10s must coalesce.
+		trDup := b.OnFault(FaultSignal{
+			Source:     ChannelTranscript,
+			Kind:       FaultNetwork,
+			ConvID:     "conv-3",
+			AttemptNum: 2,
+			Message:    "API error (attempt 2)",
+			At:         t0.Add(3 * time.Second),
+		})
+		if !trDup.Coalesced {
+			t.Fatalf("duplicate attempt 2 should coalesce, got %+v", trDup)
+		}
+	})
+}
+
+func TestBreakerSustainedProbeAndRules(t *testing.T) {
+	cfg := config.Default("", "").NetworkBreaker
+	t0 := time.Date(2026, 11, 24, 9, 0, 0, 0, time.UTC)
+
+	t.Run("short_window_120s_two_distinct_faults_trips", func(t *testing.T) {
+		b := NewNetworkBreaker(cfg)
+		tr1 := b.OnFault(FaultSignal{Source: ChannelTranscript, Kind: FaultNetwork, ConvID: "c1", Message: "EOF", At: t0})
+		if tr1.To != state.StateDegraded {
+			t.Fatalf("tr1.To = %s, want DEGRADED", tr1.To)
+		}
+		tr2 := b.OnFault(FaultSignal{Source: ChannelTranscript, Kind: FaultNetwork, ConvID: "c1", Message: "EOF", At: t0.Add(119 * time.Second)})
+		if tr2.To != state.StateTripped || tr2.Category != CategoryNetworkRecurrence {
+			t.Fatalf("tr2 = %+v, want TRIPPED (%s)", tr2, CategoryNetworkRecurrence)
+		}
+	})
+
+	t.Run("consecutive_window_300s_three_faults_trips", func(t *testing.T) {
+		b := NewNetworkBreaker(cfg)
+		b.OnFault(FaultSignal{Source: ChannelTranscript, Kind: FaultNetwork, ConvID: "c1", Message: "err1", At: t0})
+		// 125s later: outside 120s short window -> remains DEGRADED.
+		tr2 := b.OnFault(FaultSignal{Source: ChannelTranscript, Kind: FaultNetwork, ConvID: "c1", Message: "err2", At: t0.Add(125 * time.Second)})
+		if tr2.To != state.StateDegraded {
+			t.Fatalf("tr2.To = %s, want DEGRADED", tr2.To)
+		}
+		// 250s later: outside 120s short window from fault 2, but 3rd consecutive fault within 300s -> TRIPPED.
+		tr3 := b.OnFault(FaultSignal{Source: ChannelTranscript, Kind: FaultNetwork, ConvID: "c1", Message: "err3", At: t0.Add(250 * time.Second)})
+		if tr3.To != state.StateTripped || tr3.Category != CategoryNetworkConsecutive {
+			t.Fatalf("tr3 = %+v, want TRIPPED (%s)", tr3, CategoryNetworkConsecutive)
+		}
+	})
+
+	t.Run("success_turn_resets_consecutive_but_preserves_short_window", func(t *testing.T) {
+		b := NewNetworkBreaker(cfg)
+		b.OnFault(FaultSignal{Source: ChannelTranscript, Kind: FaultNetwork, ConvID: "c1", Message: "err1", At: t0})
+		trSucc := b.OnSuccessTurn(t0.Add(30 * time.Second))
+		if trSucc.To != state.StateDegraded || trSucc.Changed {
+			t.Fatalf("success at 30s should remain DEGRADED, got %+v", trSucc)
+		}
+
+		// Fault at +125s (outside 120s short window; consecutive was reset by success turn so count=1).
+		tr2 := b.OnFault(FaultSignal{Source: ChannelTranscript, Kind: FaultNetwork, ConvID: "c1", Message: "err2", At: t0.Add(125 * time.Second)})
+		if tr2.To != state.StateDegraded {
+			t.Fatalf("tr2.To = %s, want DEGRADED", tr2.To)
+		}
+
+		// Fault at +250s: consecutive count is only 2 (< 3) because success turn reset earlier fault,
+		// and short window has only 1 fault -> remains DEGRADED.
+		tr3 := b.OnFault(FaultSignal{Source: ChannelTranscript, Kind: FaultNetwork, ConvID: "c1", Message: "err3", At: t0.Add(250 * time.Second)})
+		if tr3.To != state.StateDegraded {
+			t.Fatalf("tr3.To = %s, want DEGRADED after consecutive reset", tr3.To)
+		}
+
+		// Short window preservation check: success turn at +10s does NOT prevent Rule 1 within 120s.
+		b2 := NewNetworkBreaker(cfg)
+		b2.OnFault(FaultSignal{Source: ChannelTranscript, Kind: FaultNetwork, ConvID: "c2", Message: "err1", At: t0})
+		b2.OnSuccessTurn(t0.Add(10 * time.Second))
+		trShort := b2.OnFault(FaultSignal{Source: ChannelTranscript, Kind: FaultNetwork, ConvID: "c2", Message: "err2", At: t0.Add(60 * time.Second)})
+		if trShort.To != state.StateTripped || trShort.Category != CategoryNetworkRecurrence {
+			t.Fatalf("trShort = %+v, want TRIPPED (%s) because short window preserved across success turn", trShort, CategoryNetworkRecurrence)
+		}
+	})
+
+	t.Run("probe_sustained_bypasses_coalesce_and_trips", func(t *testing.T) {
+		b := NewNetworkBreaker(cfg)
+		b.OnFault(FaultSignal{Source: ChannelProbeEdge, Kind: FaultNetwork, Message: "edge fail", At: t0})
+		tr := b.OnFault(FaultSignal{Source: ChannelProbeSustained, Kind: FaultNetwork, Message: "sustained fail", At: t0.Add(5 * time.Second)})
+		if tr.Coalesced || tr.To != state.StateTripped || tr.Category != CategoryNetworkRecurrence {
+			t.Fatalf("sustained probe transition = %+v, want non-coalesced TRIPPED", tr)
+		}
+	})
+
+	t.Run("degraded_self_heal_requires_120s_quiet_and_success_turn", func(t *testing.T) {
+		// Case 1: success before 120s quiet, then Tick at 120s heals.
+		b := NewNetworkBreaker(cfg)
+		b.OnFault(FaultSignal{Source: ChannelTranscript, Kind: FaultNetwork, ConvID: "c1", Message: "err1", At: t0})
+		b.OnSuccessTurn(t0.Add(30 * time.Second))
+		if tr := b.Tick(t0.Add(119 * time.Second)); tr.To != state.StateDegraded || tr.Changed {
+			t.Fatalf("tick at 119s = %+v, want still DEGRADED", tr)
+		}
+		if tr := b.Tick(t0.Add(120 * time.Second)); tr.From != state.StateDegraded || tr.To != state.StateNormal || !tr.Changed {
+			t.Fatalf("tick at 120s = %+v, want DEGRADED->NORMAL heal", tr)
+		}
+
+		// Case 2: 120s quiet without success stays DEGRADED until OnSuccessTurn arrives.
+		b2 := NewNetworkBreaker(cfg)
+		b2.OnFault(FaultSignal{Source: ChannelTranscript, Kind: FaultNetwork, ConvID: "c1", Message: "err1", At: t0})
+		if tr := b2.Tick(t0.Add(180 * time.Second)); tr.To != state.StateDegraded || tr.Changed {
+			t.Fatalf("tick without success = %+v, want DEGRADED", tr)
+		}
+		if tr := b2.OnSuccessTurn(t0.Add(185 * time.Second)); tr.From != state.StateDegraded || tr.To != state.StateNormal || !tr.Changed {
+			t.Fatalf("success after 185s quiet = %+v, want DEGRADED->NORMAL heal", tr)
+		}
+	})
+
+	t.Run("fatal_auth_and_quota_zero_tolerance", func(t *testing.T) {
+		bAuth := NewNetworkBreaker(cfg)
+		trAuth := bAuth.OnFault(FaultSignal{
+			Source:  ChannelTranscript,
+			Kind:    FaultFatalAuth,
+			ConvID:  "c-auth",
+			Message: "UNAUTHENTICATED (code 401)",
+			At:      t0,
+		})
+		if trAuth.From != state.StateNormal || trAuth.To != state.StateTripped || !trAuth.Changed || trAuth.Category != CategoryFatalAuth {
+			t.Fatalf("fatal auth = %+v, want immediate NORMAL->TRIPPED (%s)", trAuth, CategoryFatalAuth)
+		}
+
+		bQuota := NewNetworkBreaker(cfg)
+		// Even 1s after a network fault (inside coalesce window), FATAL_QUOTA must trip immediately.
+		bQuota.OnFault(FaultSignal{Source: ChannelProbeEdge, Kind: FaultNetwork, Message: "edge", At: t0})
+		trQuota := bQuota.OnFault(FaultSignal{
+			Source:  ChannelTranscript,
+			Kind:    FaultFatalQuota,
+			ConvID:  "c-quota",
+			Message: "RESOURCE_EXHAUSTED (code 429)",
+			At:      t0.Add(time.Second),
+		})
+		if trQuota.To != state.StateTripped || trQuota.Category != CategoryFatalQuota {
+			t.Fatalf("fatal quota = %+v, want immediate TRIPPED (%s)", trQuota, CategoryFatalQuota)
+		}
+	})
+
+	t.Run("tripped_latch_never_auto_unlocks_until_explicit_unlock", func(t *testing.T) {
+		b := NewNetworkBreaker(cfg)
+		b.OnFault(FaultSignal{Source: ChannelTranscript, Kind: FaultFatalAuth, ConvID: "c1", Message: "401", At: t0})
+
+		for i := 1; i <= 5; i++ {
+			trSucc := b.OnSuccessTurn(t0.Add(time.Duration(i) * time.Minute))
+			if trSucc.To != state.StateTripped || trSucc.Changed || b.State() != state.StateTripped {
+				t.Fatalf("OnSuccessTurn #%d unexpectedly changed TRIPPED state: %+v", i, trSucc)
+			}
+			trTick := b.Tick(t0.Add(time.Duration(i) * time.Hour))
+			if trTick.To != state.StateTripped || trTick.Changed || b.State() != state.StateTripped {
+				t.Fatalf("Tick #%d unexpectedly changed TRIPPED state: %+v", i, trTick)
+			}
+		}
+
+		b.Unlock(t0.Add(6 * time.Hour))
+		if b.State() != state.StateNormal {
+			t.Fatalf("state after Unlock = %s, want NORMAL", b.State())
+		}
+
+		// After unlock, windows are clean so a single network fault goes to DEGRADED (not TRIPPED).
+		trNext := b.OnFault(FaultSignal{Source: ChannelTranscript, Kind: FaultNetwork, ConvID: "c1", Message: "err", At: t0.Add(6*time.Hour + time.Second)})
+		if trNext.From != state.StateNormal || trNext.To != state.StateDegraded {
+			t.Fatalf("post-unlock fault = %+v, want NORMAL->DEGRADED", trNext)
+		}
+	})
+
+	t.Run("force_trip_and_restore_persisted_state", func(t *testing.T) {
+		b := NewNetworkBreaker(cfg)
+		b.ForceTrip(CategoryManualEmergency, "manual emergency stop", t0)
+		if b.State() != state.StateTripped {
+			t.Fatalf("state after ForceTrip = %s, want TRIPPED", b.State())
+		}
+		snap := b.Snapshot()
+		if snap.TripCategory != CategoryManualEmergency || snap.TripReason != "manual emergency stop" || snap.TripID == "" {
+			t.Fatalf("unexpected snapshot after ForceTrip: %+v", snap)
+		}
+
+		// Restore persisted TRIPPED state into a brand-new breaker instance.
+		persisted := state.Default()
+		persisted.GlobalState = state.StateTripped
+		persisted.TripID = snap.TripID
+		persisted.TripCategory = snap.TripCategory
+		persisted.TripReason = snap.TripReason
+		persisted.TrippedAt = t0.Format(time.RFC3339)
+
+		restored := NewNetworkBreaker(cfg)
+		restored.RestoreState(persisted)
+		if restored.State() != state.StateTripped {
+			t.Fatalf("restored state = %s, want TRIPPED", restored.State())
+		}
+		if tr := restored.OnSuccessTurn(t0.Add(10 * time.Minute)); tr.To != state.StateTripped {
+			t.Fatalf("restored TRIPPED unlocked on success: %+v", tr)
+		}
+		restored.Unlock(t0.Add(11 * time.Minute))
+		if restored.State() != state.StateNormal {
+			t.Fatalf("restored state after Unlock = %s, want NORMAL", restored.State())
+		}
+	})
+}
