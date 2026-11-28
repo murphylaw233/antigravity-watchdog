@@ -208,14 +208,14 @@ func (b *NetworkBreaker) OnFault(sig FaultSignal) BreakerTransition {
 	case FaultFatalAuth:
 		rec := toFaultRecord(sig, CategoryFatalAuth, at)
 		refNow := maxTime(at, b.lastFaultAt)
-		b.appendRecentFaultLocked(rec, refNow)
+		b.appendRecentFaultLocked(rec, at, refNow, true)
 		reason := nonEmptyOrDefault(sig.Message, "fatal authentication error")
 		return b.tripLocked(from, CategoryFatalAuth, reason, refNow)
 
 	case FaultFatalQuota:
 		rec := toFaultRecord(sig, CategoryFatalQuota, at)
 		refNow := maxTime(at, b.lastFaultAt)
-		b.appendRecentFaultLocked(rec, refNow)
+		b.appendRecentFaultLocked(rec, at, refNow, true)
 		reason := nonEmptyOrDefault(sig.Message, "fatal quota exhausted")
 		return b.tripLocked(from, CategoryFatalQuota, reason, refNow)
 
@@ -296,9 +296,15 @@ func (b *NetworkBreaker) handleNetworkFaultLocked(from state.GlobalState, sig Fa
 	shortWin := time.Duration(b.cfg.ShortWindowSec) * time.Second
 	consecWin := time.Duration(b.cfg.ConsecutiveWindowSec) * time.Second
 
-	b.shortFaults = append(pruneFaultEntries(b.shortFaults, refNow, shortWin), entry)
-	b.consecFaults = append(pruneFaultEntries(b.consecFaults, refNow, consecWin), entry)
-	b.appendRecentFaultLocked(rec, refNow)
+	b.shortFaults = pruneFaultEntries(b.shortFaults, refNow, shortWin)
+	if shortWin <= 0 || refNow.Sub(at) < shortWin {
+		b.shortFaults = append(b.shortFaults, entry)
+	}
+	b.consecFaults = pruneFaultEntries(b.consecFaults, refNow, consecWin)
+	if consecWin <= 0 || refNow.Sub(at) < consecWin {
+		b.consecFaults = append(b.consecFaults, entry)
+	}
+	b.appendRecentFaultLocked(rec, at, refNow, false)
 
 	if b.cfg.ShortWindowMaxFaults > 0 && len(b.shortFaults) >= b.cfg.ShortWindowMaxFaults {
 		reason := fmt.Sprintf("%d network faults within %ds", len(b.shortFaults), b.cfg.ShortWindowSec)
@@ -480,7 +486,7 @@ func (b *NetworkBreaker) resetTransientLocked() {
 	clear(b.convLastAt)
 }
 
-func (b *NetworkBreaker) appendRecentFaultLocked(rec state.FaultRecord, refNow time.Time) {
+func (b *NetworkBreaker) appendRecentFaultLocked(rec state.FaultRecord, recAt, refNow time.Time, alwaysAppend bool) {
 	maxSec := b.cfg.ConsecutiveWindowSec
 	if b.cfg.ShortWindowSec > maxSec {
 		maxSec = b.cfg.ShortWindowSec
@@ -495,7 +501,10 @@ func (b *NetworkBreaker) appendRecentFaultLocked(rec state.FaultRecord, refNow t
 			}
 		}
 	}
-	b.recentFaults = append(filtered, rec)
+	if alwaysAppend || maxWin <= 0 || refNow.Sub(recAt) < maxWin {
+		filtered = append(filtered, rec)
+	}
+	b.recentFaults = filtered
 }
 
 func pruneFaultEntries(entries []faultEntry, refNow time.Time, window time.Duration) []faultEntry {

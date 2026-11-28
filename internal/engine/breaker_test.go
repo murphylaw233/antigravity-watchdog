@@ -474,4 +474,59 @@ func TestBreakerMultiConvSuccessAndOutOfOrderTimestamps(t *testing.T) {
 			t.Fatalf("third fault with preserved window = %+v, want TRIPPED (%s)", tr3, CategoryNetworkRecurrence)
 		}
 	})
+
+	t.Run("out_of_order_expired_fault_does_not_false_trip_windows", func(t *testing.T) {
+		// Subcase A: newer fault at t0+200s (DEGRADED), delayed fault at t0 (>120s ShortWindowSec).
+		b := NewNetworkBreaker(cfg)
+		b.OnFault(FaultSignal{
+			Source:  ChannelProbeEdge,
+			Kind:    FaultNetwork,
+			Message: "probe edge at +200s",
+			At:      t0.Add(200 * time.Second),
+		})
+		trDelayed200 := b.OnFault(FaultSignal{
+			Source:     ChannelTranscript,
+			Kind:       FaultNetwork,
+			ConvID:     "conv-expired-short",
+			AttemptNum: 1,
+			Message:    "delayed fault 200s older",
+			At:         t0,
+		})
+		if trDelayed200.To != state.StateDegraded || trDelayed200.Changed || b.State() != state.StateDegraded {
+			t.Fatalf("200s-old delayed fault must not false-trip short window, got %+v", trDelayed200)
+		}
+
+		// Subcase B: newer fault at t0+400s (DEGRADED), delayed fault at t0 (>300s ConsecutiveWindowSec & >120s ShortWindowSec).
+		b2 := NewNetworkBreaker(cfg)
+		b2.OnFault(FaultSignal{
+			Source:  ChannelProbeEdge,
+			Kind:    FaultNetwork,
+			Message: "probe edge at +400s",
+			At:      t0.Add(400 * time.Second),
+		})
+		trDelayed400 := b2.OnFault(FaultSignal{
+			Source:     ChannelTranscript,
+			Kind:       FaultNetwork,
+			ConvID:     "conv-expired-consec",
+			AttemptNum: 1,
+			Message:    "delayed fault 400s older",
+			At:         t0,
+		})
+		if trDelayed400.To != state.StateDegraded || b2.State() != state.StateDegraded {
+			t.Fatalf("400s-old delayed fault must remain DEGRADED, got %+v", trDelayed400)
+		}
+		if snap := b2.Snapshot(); len(snap.RecentFaults) != 1 {
+			t.Fatalf("expired 400s-old fault must not append to RecentFaults, got %+v", snap.RecentFaults)
+		}
+		// One more fault at t0+550s (150s after +400s): total consecutive in window is 2 (<3) -> still DEGRADED.
+		trNext := b2.OnFault(FaultSignal{
+			Source:  ChannelProcNet,
+			Kind:    FaultNetwork,
+			Message: "stall at +550s",
+			At:      t0.Add(550 * time.Second),
+		})
+		if trNext.To != state.StateDegraded || b2.State() != state.StateDegraded {
+			t.Fatalf("fault at +550s should have only 2 consecutive faults in window (stay DEGRADED), got %+v", trNext)
+		}
+	})
 }
