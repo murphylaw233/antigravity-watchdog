@@ -314,3 +314,164 @@ func TestBreakerSustainedProbeAndRules(t *testing.T) {
 		}
 	})
 }
+
+func TestBreakerMultiConvSuccessAndOutOfOrderTimestamps(t *testing.T) {
+	cfg := config.Default("", "").NetworkBreaker
+	t0 := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+
+	t.Run("concurrent_conv_success_does_not_clear_other_conv_attempt_bypass", func(t *testing.T) {
+		b := NewNetworkBreaker(cfg)
+
+		tr1 := b.OnFault(FaultSignal{
+			Source:     ChannelTranscript,
+			Kind:       FaultNetwork,
+			ConvID:     "conv-a",
+			AttemptNum: 1,
+			Message:    "API error (attempt 1): UNAVAILABLE",
+			At:         t0,
+		})
+		if tr1.To != state.StateDegraded {
+			t.Fatalf("conv-a attempt 1 = %+v, want DEGRADED", tr1)
+		}
+
+		// Concurrent conv-b succeeds 3s later; must NOT wipe conv-a's attempt watermark.
+		trSucc := b.OnSuccessTurn(t0.Add(3 * time.Second))
+		if trSucc.To != state.StateDegraded {
+			t.Fatalf("conv-b success at +3s = %+v, want DEGRADED", trSucc)
+		}
+
+		// conv-a attempt 2 at +6s (inside 10s coalesce window) must still bypass and trip.
+		tr2 := b.OnFault(FaultSignal{
+			Source:     ChannelTranscript,
+			Kind:       FaultNetwork,
+			ConvID:     "conv-a",
+			AttemptNum: 2,
+			Message:    "API error (attempt 2): UNAVAILABLE",
+			At:         t0.Add(6 * time.Second),
+		})
+		if tr2.Coalesced || tr2.To != state.StateTripped || tr2.Category != CategoryNetworkRecurrence {
+			t.Fatalf("conv-a attempt 2 after conv-b success = %+v, want non-coalesced TRIPPED (%s)", tr2, CategoryNetworkRecurrence)
+		}
+	})
+
+	t.Run("out_of_order_attempt1_inside_coalesce_does_not_lower_higher_attempt", func(t *testing.T) {
+		customCfg := cfg
+		customCfg.ShortWindowMaxFaults = 3
+		b := NewNetworkBreaker(customCfg)
+
+		b.OnFault(FaultSignal{
+			Source:     ChannelTranscript,
+			Kind:       FaultNetwork,
+			ConvID:     "conv-ooo",
+			AttemptNum: 2,
+			Message:    "API error (attempt 2)",
+			At:         t0.Add(6 * time.Second),
+		})
+		// Delayed attempt 1 arrives with older timestamp (t0) inside coalesce window: must coalesce and NOT reset watermark to 1.
+		trLate1 := b.OnFault(FaultSignal{
+			Source:     ChannelTranscript,
+			Kind:       FaultNetwork,
+			ConvID:     "conv-ooo",
+			AttemptNum: 1,
+			Message:    "API error (attempt 1)",
+			At:         t0,
+		})
+		if !trLate1.Coalesced {
+			t.Fatalf("delayed attempt 1 = %+v, want coalesced", trLate1)
+		}
+		// Duplicate attempt 2 at t0+7s must still coalesce (not treated as 2 > 1).
+		trDup2 := b.OnFault(FaultSignal{
+			Source:     ChannelTranscript,
+			Kind:       FaultNetwork,
+			ConvID:     "conv-ooo",
+			AttemptNum: 2,
+			Message:    "API error (attempt 2)",
+			At:         t0.Add(7 * time.Second),
+		})
+		if !trDup2.Coalesced {
+			t.Fatalf("duplicate attempt 2 after delayed attempt 1 = %+v, want coalesced", trDup2)
+		}
+	})
+
+	t.Run("out_of_order_cross_channel_inside_coalesce_preserves_timestamps_and_entries", func(t *testing.T) {
+		b := NewNetworkBreaker(cfg)
+
+		// Channel 3 probe fires at t0+2s first.
+		trProbe := b.OnFault(FaultSignal{
+			Source:  ChannelProbeEdge,
+			Kind:    FaultNetwork,
+			Message: "probe edge fail",
+			At:      t0.Add(2 * time.Second),
+		})
+		if trProbe.To != state.StateDegraded {
+			t.Fatalf("probe fault = %+v, want DEGRADED", trProbe)
+		}
+
+		// Delayed Channel 2 transcript fault with older CreatedAt=t0 (-2s delta) must coalesce symmetrically.
+		trTx := b.OnFault(FaultSignal{
+			Source:     ChannelTranscript,
+			Kind:       FaultNetwork,
+			ConvID:     "conv-delay",
+			AttemptNum: 1,
+			Message:    "API error (attempt 1): UNAVAILABLE",
+			At:         t0,
+		})
+		if !trTx.Coalesced || trTx.To != state.StateDegraded {
+			t.Fatalf("delayed transcript fault = %+v, want coalesced DEGRADED", trTx)
+		}
+
+		snap := b.Snapshot()
+		if len(snap.RecentFaults) != 1 || snap.RecentFaults[0].Source != string(ChannelProbeEdge) {
+			t.Fatalf("expected newer probe fault preserved, got %+v", snap.RecentFaults)
+		}
+		// Monotonic lastFaultAt must remain t0+2s, so heal does NOT happen at t0+121s (only 119s after t0+2s).
+		b.OnSuccessTurn(t0.Add(30 * time.Second))
+		if trEarly := b.Tick(t0.Add(121 * time.Second)); trEarly.To != state.StateDegraded {
+			t.Fatalf("tick at t0+121s should still be DEGRADED (119s since probe at t0+2s), got %+v", trEarly)
+		}
+		if trHeal := b.Tick(t0.Add(122 * time.Second)); trHeal.To != state.StateNormal || !trHeal.Changed {
+			t.Fatalf("tick at t0+122s should heal DEGRADED->NORMAL, got %+v", trHeal)
+		}
+	})
+
+	t.Run("out_of_order_outside_coalesce_preserves_newer_fault_entries", func(t *testing.T) {
+		customCfg := cfg
+		customCfg.ShortWindowMaxFaults = 3
+		b := NewNetworkBreaker(customCfg)
+
+		// Newer probe arrives at t0+20s.
+		b.OnFault(FaultSignal{
+			Source:  ChannelProbeEdge,
+			Kind:    FaultNetwork,
+			Message: "probe edge at +20s",
+			At:      t0.Add(20 * time.Second),
+		})
+		// Delayed transcript arrives with CreatedAt=t0 (20s older -> outside 10s coalesce window).
+		trDelayed := b.OnFault(FaultSignal{
+			Source:     ChannelTranscript,
+			Kind:       FaultNetwork,
+			ConvID:     "conv-ooo-wide",
+			AttemptNum: 1,
+			Message:    "delayed fault at t0",
+			At:         t0,
+		})
+		if trDelayed.Coalesced || trDelayed.To != state.StateDegraded {
+			t.Fatalf("out-of-order outside coalesce = %+v, want non-coalesced DEGRADED", trDelayed)
+		}
+
+		snap := b.Snapshot()
+		if len(snap.RecentFaults) != 2 {
+			t.Fatalf("expected both newer (+20s) and delayed (t0) faults preserved, got %d: %+v", len(snap.RecentFaults), snap.RecentFaults)
+		}
+		// Third fault at t0+40s must see all 3 faults in short window and trip (proving newer +20s entry was not wiped).
+		tr3 := b.OnFault(FaultSignal{
+			Source:  ChannelProcNet,
+			Kind:    FaultNetwork,
+			Message: "procnet stall at +40s",
+			At:      t0.Add(40 * time.Second),
+		})
+		if tr3.To != state.StateTripped || tr3.Category != CategoryNetworkRecurrence {
+			t.Fatalf("third fault with preserved window = %+v, want TRIPPED (%s)", tr3, CategoryNetworkRecurrence)
+		}
+	})
+}

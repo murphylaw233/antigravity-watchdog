@@ -102,6 +102,7 @@ type NetworkBreaker struct {
 	recentFaults   []state.FaultRecord
 	convSeen       map[string]bool
 	convMaxAttempt map[string]int
+	convLastAt     map[string]time.Time
 }
 
 // NewNetworkBreaker constructs a NetworkBreaker initialized to NORMAL.
@@ -111,6 +112,7 @@ func NewNetworkBreaker(cfg config.NetworkBreakerConfig) *NetworkBreaker {
 		state:          state.StateNormal,
 		convSeen:       make(map[string]bool),
 		convMaxAttempt: make(map[string]int),
+		convLastAt:     make(map[string]time.Time),
 	}
 }
 
@@ -205,15 +207,17 @@ func (b *NetworkBreaker) OnFault(sig FaultSignal) BreakerTransition {
 	switch sig.Kind {
 	case FaultFatalAuth:
 		rec := toFaultRecord(sig, CategoryFatalAuth, at)
-		b.appendRecentFaultLocked(rec, at)
+		refNow := maxTime(at, b.lastFaultAt)
+		b.appendRecentFaultLocked(rec, refNow)
 		reason := nonEmptyOrDefault(sig.Message, "fatal authentication error")
-		return b.tripLocked(from, CategoryFatalAuth, reason, at)
+		return b.tripLocked(from, CategoryFatalAuth, reason, refNow)
 
 	case FaultFatalQuota:
 		rec := toFaultRecord(sig, CategoryFatalQuota, at)
-		b.appendRecentFaultLocked(rec, at)
+		refNow := maxTime(at, b.lastFaultAt)
+		b.appendRecentFaultLocked(rec, refNow)
 		reason := nonEmptyOrDefault(sig.Message, "fatal quota exhausted")
-		return b.tripLocked(from, CategoryFatalQuota, reason, at)
+		return b.tripLocked(from, CategoryFatalQuota, reason, refNow)
 
 	case FaultNetwork:
 		return b.handleNetworkFaultLocked(from, sig, at)
@@ -229,16 +233,37 @@ func (b *NetworkBreaker) OnFault(sig FaultSignal) BreakerTransition {
 
 func (b *NetworkBreaker) handleNetworkFaultLocked(from state.GlobalState, sig FaultSignal, at time.Time) BreakerTransition {
 	coalesceDur := time.Duration(b.cfg.FaultCoalesceSec) * time.Second
-	inCoalesce := coalesceDur > 0 && !b.lastAcceptedAt.IsZero() &&
-		at.Sub(b.lastAcceptedAt) >= 0 && at.Sub(b.lastAcceptedAt) < coalesceDur
+	inCoalesce := false
+	if coalesceDur > 0 && !b.lastAcceptedAt.IsZero() {
+		delta := at.Sub(b.lastAcceptedAt)
+		if delta < 0 {
+			delta = -delta
+		}
+		inCoalesce = delta < coalesceDur
+	}
 
 	bypass := sig.Source == ChannelProbeSustained ||
 		(sig.ConvID != "" && sig.AttemptNum >= 2 && b.convSeen[sig.ConvID] && sig.AttemptNum > b.convMaxAttempt[sig.ConvID])
 
 	if sig.ConvID != "" {
-		if sig.AttemptNum == 1 || !b.convSeen[sig.ConvID] || sig.AttemptNum > b.convMaxAttempt[sig.ConvID] {
+		lastConvAt := b.convLastAt[sig.ConvID]
+		switch {
+		case !b.convSeen[sig.ConvID]:
 			b.convSeen[sig.ConvID] = true
 			b.convMaxAttempt[sig.ConvID] = sig.AttemptNum
+			b.convLastAt[sig.ConvID] = at
+		case at.Before(lastConvAt):
+			// Out-of-order delayed event: never let an older event lower a higher attempt watermark.
+			if sig.AttemptNum > b.convMaxAttempt[sig.ConvID] {
+				b.convMaxAttempt[sig.ConvID] = sig.AttemptNum
+			}
+		case sig.AttemptNum > b.convMaxAttempt[sig.ConvID]:
+			b.convMaxAttempt[sig.ConvID] = sig.AttemptNum
+			b.convLastAt[sig.ConvID] = at
+		case sig.AttemptNum == 1 && (coalesceDur <= 0 || at.Sub(lastConvAt) >= coalesceDur):
+			// A newer attempt=1 outside the coalesce window starts a fresh retry sequence on this conversation.
+			b.convMaxAttempt[sig.ConvID] = 1
+			b.convLastAt[sig.ConvID] = at
 		}
 	}
 
@@ -253,29 +278,34 @@ func (b *NetworkBreaker) handleNetworkFaultLocked(from state.GlobalState, sig Fa
 		}
 	}
 
-	b.lastAcceptedAt = at
-	b.lastFaultAt = at
+	if b.lastAcceptedAt.IsZero() || at.After(b.lastAcceptedAt) {
+		b.lastAcceptedAt = at
+	}
+	if b.lastFaultAt.IsZero() || at.After(b.lastFaultAt) {
+		b.lastFaultAt = at
+	}
 	b.hasSuccessInDegraded = false
-	if b.degradedSince.IsZero() {
+	if b.degradedSince.IsZero() || at.Before(b.degradedSince) {
 		b.degradedSince = at
 	}
 
+	refNow := maxTime(at, b.lastFaultAt)
 	rec := toFaultRecord(sig, string(FaultNetwork), at)
 	entry := faultEntry{at: at, rec: rec}
 
 	shortWin := time.Duration(b.cfg.ShortWindowSec) * time.Second
 	consecWin := time.Duration(b.cfg.ConsecutiveWindowSec) * time.Second
 
-	b.shortFaults = append(pruneFaultEntries(b.shortFaults, at, shortWin), entry)
-	b.consecFaults = append(pruneFaultEntries(b.consecFaults, at, consecWin), entry)
-	b.appendRecentFaultLocked(rec, at)
+	b.shortFaults = append(pruneFaultEntries(b.shortFaults, refNow, shortWin), entry)
+	b.consecFaults = append(pruneFaultEntries(b.consecFaults, refNow, consecWin), entry)
+	b.appendRecentFaultLocked(rec, refNow)
 
 	if b.cfg.ShortWindowMaxFaults > 0 && len(b.shortFaults) >= b.cfg.ShortWindowMaxFaults {
 		reason := fmt.Sprintf("%d network faults within %ds", len(b.shortFaults), b.cfg.ShortWindowSec)
 		if sig.Message != "" {
 			reason = reason + ": " + sig.Message
 		}
-		return b.tripLocked(from, CategoryNetworkRecurrence, reason, at)
+		return b.tripLocked(from, CategoryNetworkRecurrence, reason, refNow)
 	}
 
 	if b.cfg.ConsecutiveMaxFaults > 0 && len(b.consecFaults) >= b.cfg.ConsecutiveMaxFaults {
@@ -283,7 +313,7 @@ func (b *NetworkBreaker) handleNetworkFaultLocked(from state.GlobalState, sig Fa
 		if sig.Message != "" {
 			reason = reason + ": " + sig.Message
 		}
-		return b.tripLocked(from, CategoryNetworkConsecutive, reason, at)
+		return b.tripLocked(from, CategoryNetworkConsecutive, reason, refNow)
 	}
 
 	b.state = state.StateDegraded
@@ -321,8 +351,6 @@ func (b *NetworkBreaker) OnSuccessTurn(at time.Time) BreakerTransition {
 	}
 
 	b.consecFaults = nil
-	clear(b.convSeen)
-	clear(b.convMaxAttempt)
 
 	if from == state.StateDegraded {
 		b.hasSuccessInDegraded = true
@@ -449,9 +477,10 @@ func (b *NetworkBreaker) resetTransientLocked() {
 	b.recentFaults = nil
 	clear(b.convSeen)
 	clear(b.convMaxAttempt)
+	clear(b.convLastAt)
 }
 
-func (b *NetworkBreaker) appendRecentFaultLocked(rec state.FaultRecord, now time.Time) {
+func (b *NetworkBreaker) appendRecentFaultLocked(rec state.FaultRecord, refNow time.Time) {
 	maxSec := b.cfg.ConsecutiveWindowSec
 	if b.cfg.ShortWindowSec > maxSec {
 		maxSec = b.cfg.ShortWindowSec
@@ -461,7 +490,7 @@ func (b *NetworkBreaker) appendRecentFaultLocked(rec state.FaultRecord, now time
 	filtered := b.recentFaults[:0]
 	for _, r := range b.recentFaults {
 		if parsed, err := time.Parse(time.RFC3339Nano, r.At); err == nil {
-			if maxWin <= 0 || now.Sub(parsed) < maxWin {
+			if maxWin <= 0 || refNow.Sub(parsed) < maxWin {
 				filtered = append(filtered, r)
 			}
 		}
@@ -469,17 +498,24 @@ func (b *NetworkBreaker) appendRecentFaultLocked(rec state.FaultRecord, now time
 	b.recentFaults = append(filtered, rec)
 }
 
-func pruneFaultEntries(entries []faultEntry, now time.Time, window time.Duration) []faultEntry {
+func pruneFaultEntries(entries []faultEntry, refNow time.Time, window time.Duration) []faultEntry {
 	if window <= 0 {
 		return nil
 	}
 	kept := entries[:0]
 	for _, e := range entries {
-		if diff := now.Sub(e.at); diff >= 0 && diff < window {
+		if refNow.Sub(e.at) < window {
 			kept = append(kept, e)
 		}
 	}
 	return kept
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if b.IsZero() || (!a.IsZero() && a.After(b)) {
+		return a
+	}
+	return b
 }
 
 func toFaultRecord(sig FaultSignal, category string, at time.Time) state.FaultRecord {
