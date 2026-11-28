@@ -1,0 +1,325 @@
+package install
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/murph/antigravity-watchdog/internal/config"
+	"github.com/murph/antigravity-watchdog/internal/state"
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
+)
+
+const (
+	DefaultInstallDir = `C:\Program Files\AntigravityWatchdog`
+	DefaultDataDir    = `C:\ProgramData\AntigravityWatchdog`
+
+	ServiceName        = "AntigravityWatchdog"
+	ServiceDisplayName = "Antigravity Watchdog"
+	ServiceDescription = "Monitors Antigravity execution health, enforces behavioral guardrails, and gates runaway upstream traffic."
+	TrayTaskName       = "AntigravityWatchdogTray"
+)
+
+// InstallOptions configures installation of Antigravity Watchdog.
+type InstallOptions struct {
+	InstallDir        string
+	DataDir           string
+	WatchdogExePath   string
+	HookExePath       string
+	UserProfile       string
+	UserSID           string
+	StartNow          bool
+	HooksPathOverride string
+}
+
+// UninstallOptions configures uninstallation of Antigravity Watchdog.
+type UninstallOptions struct {
+	InstallDir        string
+	DataDir           string
+	UserProfile       string
+	UserSID           string
+	HooksPathOverride string
+	RemoveData        bool
+}
+
+type installDeps struct {
+	applyACLs          func(dataDir, userSID string) error
+	registerService    func(name, exePath string, cfg mgr.Config, startNow bool, args ...string) error
+	unregisterService  func(name string) error
+	registerTrayTask   func(taskName, exePath, user string) error
+	unregisterTrayTask func(taskName string) error
+}
+
+func defaultInstallDeps() installDeps {
+	return installDeps{
+		applyACLs:          EnsureProgramDataACLs,
+		registerService:    registerWindowsService,
+		unregisterService:  unregisterWindowsService,
+		registerTrayTask:   registerTrayScheduledTask,
+		unregisterTrayTask: unregisterTrayScheduledTask,
+	}
+}
+
+func normalizeInstallOptions(opts InstallOptions) InstallOptions {
+	if strings.TrimSpace(opts.InstallDir) == "" {
+		if strings.TrimSpace(opts.WatchdogExePath) != "" {
+			opts.InstallDir = filepath.Dir(opts.WatchdogExePath)
+		} else {
+			opts.InstallDir = DefaultInstallDir
+		}
+	}
+	if strings.TrimSpace(opts.DataDir) == "" {
+		opts.DataDir = DefaultDataDir
+	}
+	if strings.TrimSpace(opts.WatchdogExePath) == "" {
+		opts.WatchdogExePath = filepath.Join(opts.InstallDir, "ag-watchdog.exe")
+	}
+	if strings.TrimSpace(opts.HookExePath) == "" {
+		opts.HookExePath = filepath.Join(opts.InstallDir, "ag-hook.exe")
+	}
+	return opts
+}
+
+func normalizeUninstallOptions(opts UninstallOptions) UninstallOptions {
+	if strings.TrimSpace(opts.InstallDir) == "" {
+		opts.InstallDir = DefaultInstallDir
+	}
+	if strings.TrimSpace(opts.DataDir) == "" {
+		opts.DataDir = DefaultDataDir
+	}
+	return opts
+}
+
+// Install resolves the target user, initializes config.json and state.json,
+// enforces ProgramData ACLs, merges hooks.json, registers the AntigravityWatchdog
+// Windows service, and creates the AntigravityWatchdogTray logon task.
+func Install(opts InstallOptions) error {
+	return installWithDeps(opts, defaultInstallDeps())
+}
+
+func installWithDeps(opts InstallOptions, deps installDeps) error {
+	opts = normalizeInstallOptions(opts)
+
+	profile, sid, err := ResolveTargetUser(opts.UserProfile, opts.UserSID)
+	if err != nil {
+		return err
+	}
+
+	if err := os.MkdirAll(opts.DataDir, 0o755); err != nil {
+		return fmt.Errorf("create data dir %q: %w", opts.DataDir, err)
+	}
+
+	cfgPath := filepath.Join(opts.DataDir, "config.json")
+	cfg := config.Default(profile, sid)
+	if existingCfg, err := config.Load(cfgPath); err == nil {
+		existingCfg.UserProfile = profile
+		existingCfg.UserSID = sid
+		existingCfg.GeminiRoot = filepath.Join(profile, ".gemini")
+		cfg = existingCfg
+	}
+	if err := config.SaveAtomic(cfgPath, cfg); err != nil {
+		return fmt.Errorf("save config.json: %w", err)
+	}
+
+	statePath := filepath.Join(opts.DataDir, "state.json")
+	if _, err := os.Stat(statePath); errors.Is(err, os.ErrNotExist) {
+		if err := state.SaveAtomic(statePath, state.Default()); err != nil {
+			return fmt.Errorf("save initial state.json: %w", err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("stat state.json: %w", err)
+	}
+
+	if err := deps.applyACLs(opts.DataDir, sid); err != nil {
+		return err
+	}
+
+	hooksPath := strings.TrimSpace(opts.HooksPathOverride)
+	if hooksPath == "" {
+		hooksPath = filepath.Join(profile, ".gemini", "config", "hooks.json")
+	}
+	if err := MergeHooksFile(hooksPath, opts.HookExePath); err != nil {
+		return err
+	}
+
+	svcCfg := mgr.Config{
+		ServiceType:    windows.SERVICE_WIN32_OWN_PROCESS,
+		StartType:      mgr.StartAutomatic,
+		ErrorControl:   mgr.ErrorNormal,
+		BinaryPathName: syscall.EscapeArg(opts.WatchdogExePath) + " service",
+		DisplayName:    ServiceDisplayName,
+		Description:    ServiceDescription,
+	}
+	if err := deps.registerService(ServiceName, opts.WatchdogExePath, svcCfg, opts.StartNow, "service"); err != nil {
+		return err
+	}
+
+	if err := deps.registerTrayTask(TrayTaskName, opts.WatchdogExePath, sid); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// Uninstall stops and deletes the AntigravityWatchdog service, removes the
+// AntigravityWatchdogTray scheduled task, and removes only the watchdog entry
+// from hooks.json.
+func Uninstall(opts UninstallOptions) error {
+	return uninstallWithDeps(opts, defaultInstallDeps())
+}
+
+func uninstallWithDeps(opts UninstallOptions, deps installDeps) error {
+	opts = normalizeUninstallOptions(opts)
+
+	var errs []error
+	if err := deps.unregisterService(ServiceName); err != nil {
+		errs = append(errs, err)
+	}
+	if err := deps.unregisterTrayTask(TrayTaskName); err != nil {
+		errs = append(errs, err)
+	}
+
+	hooksPath := strings.TrimSpace(opts.HooksPathOverride)
+	if hooksPath == "" {
+		if profile, _, err := ResolveTargetUser(opts.UserProfile, opts.UserSID); err == nil {
+			hooksPath = filepath.Join(profile, ".gemini", "config", "hooks.json")
+		} else if strings.TrimSpace(opts.UserProfile) != "" {
+			hooksPath = filepath.Join(filepath.Clean(opts.UserProfile), ".gemini", "config", "hooks.json")
+		}
+	}
+	if hooksPath != "" {
+		if err := RemoveHooksFile(hooksPath); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if opts.RemoveData && strings.TrimSpace(opts.DataDir) != "" {
+		if err := os.RemoveAll(opts.DataDir); err != nil {
+			errs = append(errs, fmt.Errorf("remove data dir %q: %w", opts.DataDir, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+func registerWindowsService(name, exePath string, cfg mgr.Config, startNow bool, args ...string) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("connect to Windows SCM: %w", err)
+	}
+	defer m.Disconnect()
+
+	s, err := m.OpenService(name)
+	if err == nil {
+		defer s.Close()
+		if err := s.UpdateConfig(cfg); err != nil {
+			return fmt.Errorf("update service %q config: %w", name, err)
+		}
+	} else {
+		s, err = m.CreateService(name, exePath, cfg, args...)
+		if err != nil {
+			return fmt.Errorf("create service %q: %w", name, err)
+		}
+		defer s.Close()
+	}
+
+	if startNow {
+		status, qErr := s.Query()
+		if qErr != nil || status.State != svc.Running {
+			if err := s.Start(); err != nil {
+				return fmt.Errorf("start service %q: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func unregisterWindowsService(name string) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("connect to Windows SCM: %w", err)
+	}
+	defer m.Disconnect()
+
+	s, err := m.OpenService(name)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return nil
+		}
+		return fmt.Errorf("open service %q: %w", name, err)
+	}
+	defer s.Close()
+
+	if status, err := s.Query(); err == nil && status.State != svc.Stopped {
+		_, _ = s.Control(svc.Stop)
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			st, qErr := s.Query()
+			if qErr != nil || st.State == svc.Stopped {
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+
+	if err := s.Delete(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+		return fmt.Errorf("delete service %q: %w", name, err)
+	}
+	return nil
+}
+
+func resolveSchtasksUser(userOrSID string) string {
+	trimmed := strings.TrimSpace(userOrSID)
+	if trimmed == "" {
+		return ""
+	}
+	if sid, err := windows.StringToSid(trimmed); err == nil {
+		if account, domain, _, lookupErr := sid.LookupAccount(""); lookupErr == nil && account != "" {
+			if domain != "" {
+				return domain + `\` + account
+			}
+			return account
+		}
+	}
+	return trimmed
+}
+
+func registerTrayScheduledTask(taskName, exePath, userOrSID string) error {
+	tr := fmt.Sprintf(`"%s" tray`, strings.Trim(strings.TrimSpace(exePath), `"`))
+	args := []string{
+		"/Create",
+		"/F",
+		"/TN", taskName,
+		"/SC", "ONLOGON",
+		"/TR", tr,
+	}
+	if ru := resolveSchtasksUser(userOrSID); ru != "" {
+		args = append(args, "/RU", ru)
+	}
+	cmd := exec.Command("schtasks.exe", args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("register scheduled task %q: %w (%s)", taskName, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func unregisterTrayScheduledTask(taskName string) error {
+	queryCmd := exec.Command("schtasks.exe", "/Query", "/TN", taskName)
+	if err := queryCmd.Run(); err != nil {
+		return nil
+	}
+	delCmd := exec.Command("schtasks.exe", "/Delete", "/F", "/TN", taskName)
+	out, err := delCmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("delete scheduled task %q: %w (%s)", taskName, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
