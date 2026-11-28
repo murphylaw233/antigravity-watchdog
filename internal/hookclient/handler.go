@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/murph/antigravity-watchdog/internal/ipc"
-	"github.com/murph/antigravity-watchdog/internal/state"
+	"github.com/murphylaw233/antigravity-watchdog/internal/ipc"
+	"github.com/murphylaw233/antigravity-watchdog/internal/state"
 )
 
 var (

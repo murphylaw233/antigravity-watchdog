@@ -23,7 +23,7 @@ func TestFindLanguageServerAndChurn(t *testing.T) {
 	}{
 		{
 			name:       "valid_user_install",
-			exePath:    `C:\Users\murph\AppData\Local\Programs\Antigravity\resources\app\extensions\antigravity\bin\language_server.exe`,
+			exePath:    `C:\Users\alice\AppData\Local\Programs\Antigravity\resources\app\extensions\antigravity\bin\language_server.exe`,
 			parentName: `Antigravity.exe`,
 			want:       true,
 		},
@@ -53,7 +53,7 @@ func TestFindLanguageServerAndChurn(t *testing.T) {
 		},
 		{
 			name:       "reject_non_antigravity_parent",
-			exePath:    `C:\Users\murph\AppData\Local\Programs\Antigravity\resources\app\language_server.exe`,
+			exePath:    `C:\Users\alice\AppData\Local\Programs\Antigravity\resources\app\language_server.exe`,
 			parentName: `powershell.exe`,
 			want:       false,
 		},

@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/murph/antigravity-watchdog/internal/config"
-	"github.com/murph/antigravity-watchdog/internal/state"
+	"github.com/murphylaw233/antigravity-watchdog/internal/config"
+	"github.com/murphylaw233/antigravity-watchdog/internal/state"
 )
 
 // DefaultLeaseTTL caps the maximum active duration attributed to a single invocation

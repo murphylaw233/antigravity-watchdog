@@ -14,10 +14,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/murph/antigravity-watchdog/internal/config"
-	"github.com/murph/antigravity-watchdog/internal/engine"
-	"github.com/murph/antigravity-watchdog/internal/install"
-	"github.com/murph/antigravity-watchdog/internal/ipc"
+	"github.com/murphylaw233/antigravity-watchdog/internal/config"
+	"github.com/murphylaw233/antigravity-watchdog/internal/engine"
+	"github.com/murphylaw233/antigravity-watchdog/internal/install"
+	"github.com/murphylaw233/antigravity-watchdog/internal/ipc"
 	"golang.org/x/sys/windows/svc"
 )
 

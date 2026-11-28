@@ -10,8 +10,8 @@ import (
 	"testing"
 	"unicode/utf16"
 
-	"github.com/murph/antigravity-watchdog/internal/config"
-	"github.com/murph/antigravity-watchdog/internal/state"
+	"github.com/murphylaw233/antigravity-watchdog/internal/config"
+	"github.com/murphylaw233/antigravity-watchdog/internal/state"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc/mgr"
 )
@@ -798,4 +798,105 @@ func TestUninstallCleansHooksViaConfigFallback(t *testing.T) {
 		t.Fatalf("expected DataDir removed with RemoveData=true, stat err=%v", statErr)
 	}
 }
+
+func TestInstallStagesBinariesToInstallDir(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	profileDir := filepath.Join(tmp, "userA")
+	geminiDir := filepath.Join(profileDir, ".gemini", "config")
+	if err := os.MkdirAll(geminiDir, 0o755); err != nil {
+		t.Fatalf("mkdir gemini: %v", err)
+	}
+	srcDir := filepath.Join(tmp, "下载包")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatalf("mkdir srcDir: %v", err)
+	}
+	srcWatchdog := filepath.Join(srcDir, "ag-watchdog.exe")
+	srcHook := filepath.Join(srcDir, "ag-hook.exe")
+	if err := os.WriteFile(srcWatchdog, []byte("FAKE_WATCHDOG_EXE_V1"), 0o755); err != nil {
+		t.Fatalf("write srcWatchdog: %v", err)
+	}
+	if err := os.WriteFile(srcHook, []byte("FAKE_HOOK_EXE_V1"), 0o755); err != nil {
+		t.Fatalf("write srcHook: %v", err)
+	}
+
+	installDir := filepath.Join(tmp, "Program Files", "AntigravityWatchdog")
+	dataDir := filepath.Join(tmp, "ProgramData", "AntigravityWatchdog")
+	hooksPath := filepath.Join(geminiDir, "hooks.json")
+
+	stopCount := 0
+	var registeredBinaryPath string
+	deps := installDeps{
+		resolveTargetUser: ResolveTargetUser,
+		applyACLs: func(dir, sid string) error {
+			return os.MkdirAll(dir, 0o755)
+		},
+		stopService: func(name string) error {
+			stopCount++
+			return nil
+		},
+		registerService: func(name, exePath string, cfg mgr.Config, startNow bool, args ...string) error {
+			registeredBinaryPath = exePath
+			return nil
+		},
+		unregisterService:  func(string) error { return nil },
+		registerTrayTask:   func(string, string, string) error { return nil },
+		unregisterTrayTask: func(string) error { return nil },
+	}
+
+	const testSID = "S-1-5-21-100-200-300-1001"
+	if err := installWithDeps(InstallOptions{
+		InstallDir:        installDir,
+		DataDir:           dataDir,
+		StageBinaries:     true,
+		SourceWatchdogExe: srcWatchdog,
+		SourceHookExe:     srcHook,
+		UserProfile:       profileDir,
+		UserSID:           testSID,
+		HooksPathOverride: hooksPath,
+	}, deps); err != nil {
+		t.Fatalf("installWithDeps stage failed: %v", err)
+	}
+
+	if stopCount != 1 {
+		t.Fatalf("stopService count = %d, want 1", stopCount)
+	}
+	dstWatchdog := filepath.Join(installDir, "ag-watchdog.exe")
+	dstHook := filepath.Join(installDir, "ag-hook.exe")
+	if registeredBinaryPath != dstWatchdog {
+		t.Fatalf("registeredBinaryPath = %q, want %q", registeredBinaryPath, dstWatchdog)
+	}
+	gotW, err := os.ReadFile(dstWatchdog)
+	if err != nil || string(gotW) != "FAKE_WATCHDOG_EXE_V1" {
+		t.Fatalf("staged watchdog mismatch: err=%v data=%q", err, string(gotW))
+	}
+	gotH, err := os.ReadFile(dstHook)
+	if err != nil || string(gotH) != "FAKE_HOOK_EXE_V1" {
+		t.Fatalf("staged hook mismatch: err=%v data=%q", err, string(gotH))
+	}
+	rawHooks, err := os.ReadFile(hooksPath)
+	if err != nil || !strings.Contains(string(rawHooks), filepath.Base(dstHook)) {
+		t.Fatalf("hooks.json missing staged hook path: err=%v raw=%s", err, string(rawHooks))
+	}
+
+	// Re-installing from already-staged InstallDir must skip stopService and self-copy cleanly.
+	stopCount = 0
+	if err := installWithDeps(InstallOptions{
+		InstallDir:        installDir,
+		DataDir:           dataDir,
+		StageBinaries:     true,
+		SourceWatchdogExe: dstWatchdog,
+		SourceHookExe:     dstHook,
+		UserProfile:       profileDir,
+		UserSID:           testSID,
+		HooksPathOverride: hooksPath,
+	}, deps); err != nil {
+		t.Fatalf("self-reinstall from InstallDir failed: %v", err)
+	}
+	if stopCount != 0 {
+		t.Fatalf("self-reinstall stopService count = %d, want 0", stopCount)
+	}
+}
+
 

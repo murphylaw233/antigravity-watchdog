@@ -14,12 +14,12 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/murph/antigravity-watchdog/internal/config"
-	"github.com/murph/antigravity-watchdog/internal/engine"
-	"github.com/murph/antigravity-watchdog/internal/ipc"
-	"github.com/murph/antigravity-watchdog/internal/procnet"
-	"github.com/murph/antigravity-watchdog/internal/state"
-	"github.com/murph/antigravity-watchdog/internal/wfp"
+	"github.com/murphylaw233/antigravity-watchdog/internal/config"
+	"github.com/murphylaw233/antigravity-watchdog/internal/engine"
+	"github.com/murphylaw233/antigravity-watchdog/internal/ipc"
+	"github.com/murphylaw233/antigravity-watchdog/internal/procnet"
+	"github.com/murphylaw233/antigravity-watchdog/internal/state"
+	"github.com/murphylaw233/antigravity-watchdog/internal/wfp"
 	"golang.org/x/sys/windows"
 )
 

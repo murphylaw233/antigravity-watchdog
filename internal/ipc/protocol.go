@@ -3,7 +3,7 @@ package ipc
 import (
 	"strings"
 
-	"github.com/murph/antigravity-watchdog/internal/state"
+	"github.com/murphylaw233/antigravity-watchdog/internal/state"
 )
 
 // PipeName is the canonical Windows named pipe endpoint hosted by ag-watchdog.exe.

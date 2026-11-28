@@ -12,7 +12,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/murph/antigravity-watchdog/internal/procnet"
+	"github.com/murphylaw233/antigravity-watchdog/internal/procnet"
 	"golang.org/x/sys/windows"
 )
 
@@ -409,7 +409,7 @@ func TestDynamicGateMockedRebindAndIdempotent(t *testing.T) {
 		t.Fatal("new gate must start inactive")
 	}
 
-	exe1 := `C:\Users\murph\AppData\Local\Programs\Antigravity\resources\app\language_server.exe`
+	exe1 := `C:\Users\alice\AppData\Local\Programs\Antigravity\resources\app\language_server.exe`
 	killed, err := gate.Engage(exe1, []uint32{1001})
 	if err != nil {
 		t.Fatalf("Engage failed: %v", err)
@@ -502,7 +502,7 @@ func TestDynamicGateMockedRebindAndIdempotent(t *testing.T) {
 
 	// Idempotent Engage on equivalent normalized/case path must not recreate WFP session or sleep again.
 	sleeps = nil
-	uncleanedSameExe := `c:\Users\murph\AppData\Local\Programs\Antigravity\resources\..\resources\app\LANGUAGE_SERVER.EXE`
+	uncleanedSameExe := `c:\Users\alice\AppData\Local\Programs\Antigravity\resources\..\resources\app\LANGUAGE_SERVER.EXE`
 	killed2, err := gate.Engage(uncleanedSameExe, []uint32{1001})
 	if err != nil {
 		t.Fatalf("idempotent Engage failed: %v", err)

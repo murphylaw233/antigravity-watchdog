@@ -14,12 +14,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/murph/antigravity-watchdog/internal/config"
-	"github.com/murph/antigravity-watchdog/internal/install"
-	"github.com/murph/antigravity-watchdog/internal/ipc"
-	"github.com/murph/antigravity-watchdog/internal/state"
-	"github.com/murph/antigravity-watchdog/internal/ui"
-	"github.com/murph/antigravity-watchdog/internal/wfp"
+	"github.com/murphylaw233/antigravity-watchdog/internal/config"
+	"github.com/murphylaw233/antigravity-watchdog/internal/install"
+	"github.com/murphylaw233/antigravity-watchdog/internal/ipc"
+	"github.com/murphylaw233/antigravity-watchdog/internal/state"
+	"github.com/murphylaw233/antigravity-watchdog/internal/ui"
+	"github.com/murphylaw233/antigravity-watchdog/internal/wfp"
 	"golang.org/x/sys/windows"
 )
 
@@ -235,6 +235,7 @@ func cmdInstall(args []string, stdout, stderr io.Writer) error {
 	userSID := fs.String("user-sid", "", "Target user Windows SID")
 	hooksPath := fs.String("hooks-path", "", "Override path to hooks.json")
 	startNow := fs.Bool("start", true, "Start Windows service immediately after installation")
+	noCopy := fs.Bool("no-copy", false, "Do not copy ag-watchdog.exe and ag-hook.exe into InstallDir; run in place")
 	helpShown, err := parseFlags(fs, args)
 	if err != nil || helpShown {
 		return err
@@ -243,8 +244,22 @@ func cmdInstall(args []string, stdout, stderr io.Writer) error {
 	resolvedInstallDir := strings.TrimSpace(*installDir)
 	resolvedWatchdog := strings.TrimSpace(*watchdogExe)
 	resolvedHook := strings.TrimSpace(*hookExe)
+	stageBinaries := false
+	srcWatchdog := ""
+	srcHook := ""
 
-	if resolvedInstallDir == "" && resolvedWatchdog == "" && resolvedHook == "" {
+	if !*noCopy && resolvedWatchdog == "" && resolvedHook == "" {
+		if exe, exeErr := os.Executable(); exeErr == nil {
+			siblingHook := filepath.Join(filepath.Dir(exe), "ag-hook.exe")
+			if _, hookErr := os.Stat(siblingHook); hookErr == nil {
+				stageBinaries = true
+				srcWatchdog = exe
+				srcHook = siblingHook
+			}
+		}
+	}
+
+	if !stageBinaries && resolvedInstallDir == "" && resolvedWatchdog == "" && resolvedHook == "" {
 		defaultWatchdog := filepath.Join(install.DefaultInstallDir, "ag-watchdog.exe")
 		if _, statErr := os.Stat(defaultWatchdog); statErr != nil {
 			if exe, exeErr := os.Executable(); exeErr == nil {
@@ -261,6 +276,9 @@ func cmdInstall(args []string, stdout, stderr io.Writer) error {
 		DataDir:           resolveDataDir(*dataDir),
 		WatchdogExePath:   resolvedWatchdog,
 		HookExePath:       resolvedHook,
+		StageBinaries:     stageBinaries,
+		SourceWatchdogExe: srcWatchdog,
+		SourceHookExe:     srcHook,
 		UserProfile:       strings.TrimSpace(*userProfile),
 		UserSID:           strings.TrimSpace(*userSID),
 		StartNow:          *startNow,
@@ -275,10 +293,11 @@ func cmdInstall(args []string, stdout, stderr io.Writer) error {
 		effectiveInstallDir = install.DefaultInstallDir
 	}
 	_, _ = fmt.Fprintf(stdout, "Installed %s\n", install.ServiceName)
-	_, _ = fmt.Fprintf(stdout, "  InstallDir: %s\n", effectiveInstallDir)
-	_, _ = fmt.Fprintf(stdout, "  DataDir:    %s\n", opts.DataDir)
-	_, _ = fmt.Fprintf(stdout, "  TrayTask:   %s\n", install.TrayTaskName)
-	_, _ = fmt.Fprintf(stdout, "  Started:    %v\n", opts.StartNow)
+	_, _ = fmt.Fprintf(stdout, "  InstallDir:     %s\n", effectiveInstallDir)
+	_, _ = fmt.Fprintf(stdout, "  DataDir:        %s\n", opts.DataDir)
+	_, _ = fmt.Fprintf(stdout, "  TrayTask:       %s\n", install.TrayTaskName)
+	_, _ = fmt.Fprintf(stdout, "  StagedBinaries: %v\n", opts.StageBinaries)
+	_, _ = fmt.Fprintf(stdout, "  Started:        %v\n", opts.StartNow)
 	return nil
 }
 

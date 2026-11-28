@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/murph/antigravity-watchdog/internal/procnet"
+	"github.com/murphylaw233/antigravity-watchdog/internal/procnet"
 )
 
 const (

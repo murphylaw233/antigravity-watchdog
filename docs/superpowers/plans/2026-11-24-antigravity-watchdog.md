@@ -8,7 +8,7 @@
 
 **Tech Stack:** Go 1.23+（`CGO_ENABLED=0` 纯 Go 编译 `windows/amd64`）、仅引入 `golang.org/x/sys` 与 `github.com/Microsoft/go-winio`，其余（WFP `fwpuclnt.dll`、TCP 表与 `SetTcpEntry` `iphlpapi.dll`、SCM、SDDL/ACL、`Shell_NotifyIconW`、Toast）全部通过纯 Go Win32 系统调用实现。
 
-**Spec:** [2026-11-24-antigravity-watchdog-design.md](file:///D:/开发/AI工具/antigravity-watchdog/docs/superpowers/specs/2026-11-24-antigravity-watchdog-design.md)
+**Spec:** [2026-11-24-antigravity-watchdog-design.md](../specs/2026-11-24-antigravity-watchdog-design.md)
 
 ## Global Constraints
 
@@ -34,7 +34,7 @@
 ## File Structure
 
 ```text
-D:\开发\AI工具\antigravity-watchdog\
+
 ├── go.mod
 ├── go.sum
 ├── scripts\
@@ -88,13 +88,13 @@ D:\开发\AI工具\antigravity-watchdog\
 ### Task 1: 环境初始化、配置契约与原子状态持久化 (`internal/config`, `internal/state`)
 
 **Files:**
-- Create: `D:\开发\AI工具\antigravity-watchdog\go.mod`
-- Create: `D:\开发\AI工具\antigravity-watchdog\scripts\build.ps1`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\config\config.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\config\config_test.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\state\state.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\state\incident.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\state\state_test.go`
+- Create: `go.mod`
+- Create: `scripts\build.ps1`
+- Create: `internal\config\config.go`
+- Create: `internal\config\config_test.go`
+- Create: `internal\state\state.go`
+- Create: `internal\state\incident.go`
+- Create: `internal\state\state_test.go`
 
 **Interfaces:**
 - Consumes: 标准库及 `golang.org/x/sys/windows`（`MoveFileExW`、`FlushFileBuffers`）。
@@ -108,7 +108,7 @@ D:\开发\AI工具\antigravity-watchdog\
 
 - [ ] **Step 1: 安装 Go 1.23+（若未安装）并初始化项目骨架**
   - 检查 `go version`；若未安装，执行 `winget install --id GoLang.Go --exact --accept-source-agreements --accept-package-agreements`，刷新 PATH 后确认 `go version` 输出 `>= go1.23`。
-  - 在 `D:\开发\AI工具\antigravity-watchdog` 初始化 Git 仓库与模块：`git init`、`go mod init github.com/murph/antigravity-watchdog`、`go get golang.org/x/sys@latest github.com/Microsoft/go-winio@latest`。
+  - 在 `<repo-root>` 初始化 Git 仓库与模块：`git init`、`go mod init github.com/murphylaw233/antigravity-watchdog`、`go get golang.org/x/sys@latest github.com/Microsoft/go-winio@latest`。
   - 编写 `scripts\build.ps1`（占位先编译所有存在包，`CGO_ENABLED=0 GOARCH=amd64`）。
 
 - [ ] **Step 2: 编写配置与原子状态/事故快照的失败测试 (`config_test.go`, `state_test.go`)**
@@ -117,7 +117,7 @@ D:\开发\AI工具\antigravity-watchdog\
   - `TestWriteAndUnlockIncident`: 验证 `WriteIncident` 生成 `<ts>_<trip_id>.json` 且 `MarkIncidentUnlocked` 原子回填 `unlocked_at` 与 `unlock_actor`。
 
 - [ ] **Step 3: 运行测试确认失败**
-  - Run: `cd D:\开发\AI工具\antigravity-watchdog; $env:CGO_ENABLED="0"; go test -v ./internal/config ./internal/state`
+  - Run: `cd <repo-root>; $env:CGO_ENABLED="0"; go test -v ./internal/config ./internal/state`
   - Expected: FAIL（包/符号未定义）。
 
 - [ ] **Step 4: 实现 `config.go`、`state.go`、`incident.go`**
@@ -134,9 +134,9 @@ D:\开发\AI工具\antigravity-watchdog\
 ### Task 2: 日志分类器与只读增量 Transcript Tailer (`internal/transcript`)
 
 **Files:**
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\transcript\classifier.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\transcript\tailer.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\transcript\transcript_test.go`
+- Create: `internal\transcript\classifier.go`
+- Create: `internal\transcript\tailer.go`
+- Create: `internal\transcript\transcript_test.go`
 
 **Interfaces:**
 - Consumes: 标准库、`golang.org/x/sys/windows`（`CreateFileW` 共享标志）。
@@ -168,10 +168,10 @@ D:\开发\AI工具\antigravity-watchdog\
 ### Task 3: 三域解耦状态机 (`internal/engine/breaker.go`, `internal/engine/behavior.go`)
 
 **Files:**
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\engine\breaker.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\engine\behavior.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\engine\breaker_test.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\engine\behavior_test.go`
+- Create: `internal\engine\breaker.go`
+- Create: `internal\engine\behavior.go`
+- Create: `internal\engine\breaker_test.go`
+- Create: `internal\engine\behavior_test.go`
 
 **Interfaces:**
 - Consumes: `internal/config`, `internal/state`。
@@ -205,12 +205,12 @@ D:\开发\AI工具\antigravity-watchdog\
 ### Task 4: 命名管道 IPC 与极速 Hook 客户端 (`internal/ipc`, `internal/hookclient`, `cmd/ag-hook`)
 
 **Files:**
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\ipc\protocol.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\ipc\pipe_windows.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\ipc\ipc_test.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\hookclient\handler.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\hookclient\handler_test.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\cmd\ag-hook\main.go`
+- Create: `internal\ipc\protocol.go`
+- Create: `internal\ipc\pipe_windows.go`
+- Create: `internal\ipc\ipc_test.go`
+- Create: `internal\hookclient\handler.go`
+- Create: `internal\hookclient\handler_test.go`
+- Create: `cmd\ag-hook\main.go`
 
 **Interfaces:**
 - Consumes: `internal/state`, `github.com/Microsoft/go-winio`。
@@ -244,12 +244,12 @@ D:\开发\AI工具\antigravity-watchdog\
 ### Task 5: 上游探针与 `language_server.exe` 进程/TCP 遥测 (`internal/probe`, `internal/procnet`)
 
 **Files:**
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\probe\probe.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\probe\wininet_windows.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\probe\probe_test.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\procnet\proc_windows.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\procnet\tcp_windows.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\procnet\procnet_test.go`
+- Create: `internal\probe\probe.go`
+- Create: `internal\probe\wininet_windows.go`
+- Create: `internal\probe\probe_test.go`
+- Create: `internal\procnet\proc_windows.go`
+- Create: `internal\procnet\tcp_windows.go`
+- Create: `internal\procnet\procnet_test.go`
 
 **Interfaces:**
 - Consumes: `golang.org/x/sys/windows`、`golang.org/x/sys/windows/registry`。
@@ -288,10 +288,10 @@ D:\开发\AI工具\antigravity-watchdog\
 ### Task 6: WFP 动态断网闸门与安全自检器 (`internal/wfp`)
 
 **Files:**
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\wfp\guids.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\wfp\gate_windows.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\wfp\verify_windows.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\wfp\wfp_test.go`
+- Create: `internal\wfp\guids.go`
+- Create: `internal\wfp\gate_windows.go`
+- Create: `internal\wfp\verify_windows.go`
+- Create: `internal\wfp\wfp_test.go`
 
 **Interfaces:**
 - Consumes: `internal/procnet`、`golang.org/x/sys/windows`。
@@ -324,8 +324,8 @@ D:\开发\AI工具\antigravity-watchdog\
 ### Task 7: 监控编排协调器 (`internal/engine/coordinator.go`)
 
 **Files:**
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\engine\coordinator.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\engine\coordinator_test.go`
+- Create: `internal\engine\coordinator.go`
+- Create: `internal\engine\coordinator_test.go`
 
 **Interfaces:**
 - Consumes: `internal/config`, `internal/state`, `internal/transcript`, `internal/ipc`, `internal/probe`, `internal/procnet`, `internal/wfp`, `engine.NetworkBreaker`, `engine.BehaviorGuard`。
@@ -357,10 +357,10 @@ D:\开发\AI工具\antigravity-watchdog\
 ### Task 8: 安装器、安全 ACL 与 `hooks.json` 合并 (`internal/install`)
 
 **Files:**
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\install\hooks_json.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\install\acl_windows.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\install\service_windows.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\install\install_test.go`
+- Create: `internal\install\hooks_json.go`
+- Create: `internal\install\acl_windows.go`
+- Create: `internal\install\service_windows.go`
+- Create: `internal\install\install_test.go`
 
 **Interfaces:**
 - Consumes: `internal/config`, `internal/state`, `golang.org/x/sys/windows`, `golang.org/x/sys/windows/svc/mgr`。
@@ -393,10 +393,10 @@ D:\开发\AI工具\antigravity-watchdog\
 ### Task 9: Windows 服务宿主、纯 Go 系统托盘与多模式 CLI (`internal/ui`, `cmd/ag-watchdog`)
 
 **Files:**
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\ui\service_runner_windows.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\internal\ui\tray_windows.go`
-- Create: `D:\开发\AI工具\antigravity-watchdog\cmd\ag-watchdog\main.go`
-- Modify: `D:\开发\AI工具\antigravity-watchdog\scripts\build.ps1`
+- Create: `internal\ui\service_runner_windows.go`
+- Create: `internal\ui\tray_windows.go`
+- Create: `cmd\ag-watchdog\main.go`
+- Modify: `scripts\build.ps1`
 
 **Interfaces:**
 - Consumes: `internal/config`, `internal/state`, `internal/ipc`, `internal/transcript`, `internal/probe`, `internal/procnet`, `internal/wfp`, `internal/engine`, `internal/install`, `golang.org/x/sys/windows/svc`。

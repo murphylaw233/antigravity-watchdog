@@ -2,7 +2,7 @@
 
 - **文档版本**：v1.0（设计定稿待评审）
 - **日期**：2026-11-24
-- **项目目录**：`D:\开发\AI工具\antigravity-watchdog\`
+- **项目目录**：`<repo-root>\`
 - **目标平台**：Windows 10/11 (x64)，Google Antigravity 2.0 桌面端
 
 ---
@@ -47,8 +47,8 @@
 
 1. **客户端进程拓扑**
    - 运行形态为 **Antigravity 2.0 桌面应用（实测 v2.34.0）**：
-     - UI 壳进程：`C:\Users\murph\AppData\Local\Programs\antigravity\Antigravity.exe`（Electron 多进程架构）。
-     - 唯一后端执行引擎：`C:\Users\murph\AppData\Local\Programs\antigravity\resources\bin\language_server.exe`（约 207 MB Go 二进制，作为 `Antigravity.exe` 的直接子进程运行，承载所有会话状态持久化、工具调用调度与云端模型请求）。
+     - UI 壳进程：`C:\Users\<user>\AppData\Local\Programs\antigravity\Antigravity.exe`（Electron 多进程架构）。
+     - 唯一后端执行引擎：`C:\Users\<user>\AppData\Local\Programs\antigravity\resources\bin\language_server.exe`（约 207 MB Go 二进制，作为 `Antigravity.exe` 的直接子进程运行，承载所有会话状态持久化、工具调用调度与云端模型请求）。
    - 本机未安装 `agy` CLI，亦未安装旧版独立 Antigravity IDE。
 
 2. **网络拓扑实证（Fake-IP TUN 模式）**
@@ -56,8 +56,8 @@
    - **关键推论**：在 Fake-IP TUN 下，即使上游代理节点已断连或不可达，本地 TCP 握手仍会瞬间返回 `Established`，故障只会在 TLS 握手或流式读取阶段表现为挂起、超时或连接重置。因此**不能仅凭本机 TCP 连接状态判网**，必须结合**主动上游 HTTPS/TLS 探针**与**在途静默/连接抖动检测**。
 
 3. **日志与会话存储实证（替代人工断网验证）**
-   - `C:\Users\murph\AppData\Roaming\Antigravity\logs\language_server.log` 在常规活跃运行期间**实测为 0 字节**（且每次重启会被截断清空）；`main.log` 仅记录 Electron 壳层启动、自动更新和 WSL 状态，**两者均不能作为主监控源**。
-   - 真实故障与用量记录实时落在各会话的 `C:\Users\murph\.gemini\antigravity\brain\<conversation-id>\.system_generated\logs\transcript.jsonl`（与用户已安装的 `ccusage antigravity` 同源体系）：
+   - `C:\Users\<user>\AppData\Roaming\Antigravity\logs\language_server.log` 在常规活跃运行期间**实测为 0 字节**（且每次重启会被截断清空）；`main.log` 仅记录 Electron 壳层启动、自动更新和 WSL 状态，**两者均不能作为主监控源**。
+   - 真实故障与用量记录实时落在各会话的 `C:\Users\<user>\.gemini\antigravity\brain\<conversation-id>\.system_generated\logs\transcript.jsonl`（与用户已安装的 `ccusage antigravity` 同源体系）：
      - 从历史会话中直接捕获到 25 条 `ERROR_MESSAGE` 样本：
        - **503 重试风暴**：`{"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","error":"API error (attempt 1..6): UNAVAILABLE (code 503): No capacity available for model ... on the server"}`（实测呈现 `6s → 9s → 18s → 21s → 56s` 退避重试，甚至 8 分钟内连续出现两轮 5 次风暴）；
        - **流中断**：`{"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","error":"The stream was interrupted. Please continue the task you were working on."}`；
@@ -66,7 +66,7 @@
      - `PLANNER_RESPONSE` 行均为**顶层 JSON 字段**（无嵌套 wrapper），实测包含 `step_index`、`source`、`type`、`status`、`created_at`、`model`、`input_tokens`、`output_tokens`、`cache_read_tokens` 及 `tool_calls`，可直接用于只读步骤追踪与资源预算统计。
 
 4. **全局 Hooks 实证（Verification 1 结果）**
-   - 全局配置 `C:\Users\murph\.gemini\config\hooks.json` 在 Antigravity 2.0 桌面端 v2.34.0 上**支持热加载，无需重启应用**，即时生效于全部运行中的主对话及新派生子 Agent。
+   - 全局配置 `C:\Users\<user>\.gemini\config\hooks.json` 在 Antigravity 2.0 桌面端 v2.34.0 上**支持热加载，无需重启应用**，即时生效于全部运行中的主对话及新派生子 Agent。
    - **已验证可用事件**：`SessionStart`、`PreInvocation`、`PreToolUse`、`PostInvocation`、`Stop`（其中 `SessionStart`/`PreInvocation`/`PostInvocation`/`Stop` 必须使用扁平 handler 数组；`PreToolUse` 使用 `matcher` + `hooks` 嵌套结构）。
    - **关键限制（实测修正）**：
      - `PostToolUse` 在 `read_file` 上**未触发** —— 系统不得依赖 `PostToolUse` 推进关键状态机（如清除 `IN_FLIGHT` 或统计成功）。
@@ -152,7 +152,7 @@ flowchart TD
 - `ag-watchdog.exe tray`：运行于 **Session 1+ 当前用户桌面** 的轻量交互端（随用户登录自启）。负责渲染绿/黄/红三态系统托盘图标、展示当前拦截/预警详情、弹出 Windows Toast 通知、提供一键急停和“二次确认”手动解锁入口，所有控制指令通过命名管道发往 Service。
 - `ag-watchdog.exe run`：单进程桌面直跑模式（需以管理员权限启动，将 Service 引擎与 Tray UI 合并在同一进程中），用于开发调试或用户不希望注册系统服务时的便携运行。
 - `ag-watchdog.exe install` / `uninstall`：提权安装/卸载器：
-  - 探测并记录当前交互用户的 `USERPROFILE`（如 `C:\Users\murph`）及用户 SID；
+  - 探测并记录当前交互用户的 `USERPROFILE`（如 `C:\Users\<user>`）及用户 SID；
   - 初始化 `C:\ProgramData\AntigravityWatchdog\` 目录及安全 ACL，生成默认 `config.json` 与 `NORMAL` 态 `state.json`；
   - **安全合并**（而非覆盖）`C:\Users\<user>\.gemini\config\hooks.json`，仅写入/更新顶层键 `"antigravity-watchdog"`；卸载时仅删除该键并保留用户其他 Hook 配置（若为空对象则可选择保留 `{}`）；
   - 注册并启动 Windows 服务与用户登录托盘任务。
@@ -164,7 +164,7 @@ flowchart TD
 
 ### 4.3 Session 0 隔离与跨权限安全边界（关键设计决策）
 Windows 服务运行在 `LocalSystem`（Session 0），而 `Antigravity.exe`、`language_server.exe` 与 `tray` 运行在交互用户会话（Session 1+）。必须明确解决以下隔离问题：
-1. **路径显式配置（禁止依赖服务的 `%USERPROFILE%`）**：`LocalSystem` 下的 `%USERPROFILE%` 指向系统目录而非用户目录。`install` 时将真实用户的 `gemini_root`（如 `C:\Users\murph\.gemini`）和 `antigravity_exe_hint` 写入 `C:\ProgramData\AntigravityWatchdog\config.json`。
+1. **路径显式配置（禁止依赖服务的 `%USERPROFILE%`）**：`LocalSystem` 下的 `%USERPROFILE%` 指向系统目录而非用户目录。`install` 时将真实用户的 `gemini_root`（如 `C:\Users\<user>\.gemini`）和 `antigravity_exe_hint` 写入 `C:\ProgramData\AntigravityWatchdog\config.json`。
 2. **共享状态目录 ACL**：`C:\ProgramData\AntigravityWatchdog\` 仅授予 `SYSTEM` 与 `Administrators` **完全控制权**；仅授予安装用户对 `state.json`、`incidents\`、`logs\` 的**只读权限**，防止普通进程篡改锁存状态。
 3. **命名管道安全**：`\\.\pipe\AntigravityWatchdog` 创建时强制启用 `PIPE_REJECT_REMOTE_CLIENTS`，并通过显式 SDDL 安全描述符仅允许 `SYSTEM`、`Administrators` 与安装时记录的特定用户 SID 连接。
 4. **原子状态持久化**：更新 `state.json` 时先写入同目录 `state.json.tmp` 并 `FlushFileBuffers`，再调用 Windows `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 原子替换，确保 `ag-hook.exe` 并发读取时绝不会读到半截 JSON。
@@ -383,9 +383,9 @@ stateDiagram-v2
 ```json
 {
   "version": 1,
-  "user_profile": "C:\\Users\\murph",
+  "user_profile": "C:\\Users\\<user>",
   "user_sid": "S-1-5-21-...",
-  "gemini_root": "C:\\Users\\murph\\.gemini",
+  "gemini_root": "C:\\Users\\<user>\\.gemini",
   "antigravity_server_exe_name": "language_server.exe",
   "probe": {
     "endpoints": [

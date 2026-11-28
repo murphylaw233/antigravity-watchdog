@@ -1,4 +1,4 @@
-module github.com/murph/antigravity-watchdog
+module github.com/murphylaw233/antigravity-watchdog
 
 go 1.27.4
 

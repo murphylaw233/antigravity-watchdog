@@ -9,7 +9,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/murph/antigravity-watchdog/internal/state"
+	"github.com/murphylaw233/antigravity-watchdog/internal/state"
 	"golang.org/x/sys/windows"
 )
 
@@ -245,7 +245,7 @@ func TestHookPayloadJSON(t *testing.T) {
 	raw := `{
 		"hookEventName": "Stop",
 		"conversationId": "conv-abc",
-		"transcriptPath": "C:\\Users\\murph\\.gemini\\transcript.jsonl",
+		"transcriptPath": "C:\\Users\\alice\\.gemini\\transcript.jsonl",
 		"workspacePaths": ["d:\\work"],
 		"modelName": "gemini-3",
 		"lastUserInput": "hello",

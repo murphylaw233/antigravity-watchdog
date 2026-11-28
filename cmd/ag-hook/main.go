@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/murph/antigravity-watchdog/internal/hookclient"
-	"github.com/murph/antigravity-watchdog/internal/ipc"
+	"github.com/murphylaw233/antigravity-watchdog/internal/hookclient"
+	"github.com/murphylaw233/antigravity-watchdog/internal/ipc"
 )
 
 const (

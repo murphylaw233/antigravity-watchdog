@@ -7,18 +7,18 @@ import (
 )
 
 func TestConfigDefaultMatchesSpec(t *testing.T) {
-	cfg := Default(`C:\Users\murph`, "S-1-5-21-1000")
+	cfg := Default(`C:\Users\alice`, "S-1-5-21-1000")
 
 	if cfg.Version != 1 {
 		t.Fatalf("expected version=1, got %d", cfg.Version)
 	}
-	if cfg.UserProfile != `C:\Users\murph` {
+	if cfg.UserProfile != `C:\Users\alice` {
 		t.Fatalf("unexpected user_profile: %q", cfg.UserProfile)
 	}
 	if cfg.UserSID != "S-1-5-21-1000" {
 		t.Fatalf("unexpected user_sid: %q", cfg.UserSID)
 	}
-	expectedGemini := filepath.Join(`C:\Users\murph`, ".gemini")
+	expectedGemini := filepath.Join(`C:\Users\alice`, ".gemini")
 	if cfg.GeminiRoot != expectedGemini {
 		t.Fatalf("expected gemini_root=%q, got %q", expectedGemini, cfg.GeminiRoot)
 	}
@@ -101,7 +101,7 @@ func TestConfigSaveAtomicAndLoadRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 
-	want := Default(`C:\Users\murph`, "S-1-5-21-1000")
+	want := Default(`C:\Users\alice`, "S-1-5-21-1000")
 	want.NetworkBreaker.ShortWindowMaxFaults = 3
 	if err := SaveAtomic(path, want); err != nil {
 		t.Fatalf("SaveAtomic failed: %v", err)
@@ -131,7 +131,7 @@ func TestConfigLoadWithUTF8BOM(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
 
-	want := Default(`C:\Users\murph`, "S-1-5-21-1000")
+	want := Default(`C:\Users\alice`, "S-1-5-21-1000")
 	if err := SaveAtomic(path, want); err != nil {
 		t.Fatalf("SaveAtomic failed: %v", err)
 	}

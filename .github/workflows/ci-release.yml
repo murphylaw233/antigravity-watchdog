@@ -1,0 +1,66 @@
+name: CI and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        shell: pwsh
+        run: go vet -mod=readonly ./...
+
+      - name: Test
+        shell: pwsh
+        run: go test -mod=readonly -v -count=1 ./...
+
+      - name: Verify ag-hook dependency isolation
+        shell: pwsh
+        run: |
+          $forbidden = go list -mod=readonly -f '{{range .Deps}}{{println .}}{{end}}' ./cmd/ag-hook | Select-String "net/http|wfp|internal/ui|svc"
+          if ($forbidden) {
+            Write-Error ("Forbidden ag-hook dependencies found: " + $forbidden)
+            exit 1
+          }
+
+      - name: Build binaries
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
+
+      - name: Package release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Version $env:GITHUB_REF_NAME
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/antigravity-watchdog-*.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/murph/antigravity-watchdog/internal/state"
+	"github.com/murphylaw233/antigravity-watchdog/internal/state"
 )
 
 func TestCLIHelpAndErrorHandling(t *testing.T) {

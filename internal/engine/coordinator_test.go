@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/murph/antigravity-watchdog/internal/config"
-	"github.com/murph/antigravity-watchdog/internal/ipc"
-	"github.com/murph/antigravity-watchdog/internal/procnet"
-	"github.com/murph/antigravity-watchdog/internal/state"
-	"github.com/murph/antigravity-watchdog/internal/wfp"
+	"github.com/murphylaw233/antigravity-watchdog/internal/config"
+	"github.com/murphylaw233/antigravity-watchdog/internal/ipc"
+	"github.com/murphylaw233/antigravity-watchdog/internal/procnet"
+	"github.com/murphylaw233/antigravity-watchdog/internal/state"
+	"github.com/murphylaw233/antigravity-watchdog/internal/wfp"
 )
 
 type fakeClock struct {
@@ -280,7 +280,7 @@ func TestCoordinatorStage1ThenStage2Escalation(t *testing.T) {
 		wfpMock := &mockWFP{killedCount: 3}
 		procMock := &mockProcNet{
 			procs: []procnet.ServerProcess{
-				{PID: 4242, ExePath: `C:\Users\murph\AppData\Local\Programs\Antigravity\language_server.exe`, ParentPID: 1000},
+				{PID: 4242, ExePath: `C:\Users\alice\AppData\Local\Programs\Antigravity\language_server.exe`, ParentPID: 1000},
 			},
 		}
 		notifier := &mockNotifier{}
@@ -401,7 +401,7 @@ func TestCoordinatorStage1ThenStage2Escalation(t *testing.T) {
 
 		// Simulate language_server.exe restart to a new PID while WFP is active -> triggers RebindPIDs.
 		procMock.SetProcs([]procnet.ServerProcess{
-			{PID: 9001, ExePath: `C:\Users\murph\AppData\Local\Programs\Antigravity\language_server.exe`, ParentPID: 1000},
+			{PID: 9001, ExePath: `C:\Users\alice\AppData\Local\Programs\Antigravity\language_server.exe`, ParentPID: 1000},
 		})
 		coord.Tick(clk.Advance(3 * time.Second))
 		calls = wfpMock.Calls()
@@ -616,7 +616,7 @@ func TestCoordinatorBootWhileTrippedNoAutoWFP(t *testing.T) {
 	// Explicit OpUnlock clears TRIPPED, disengages WFP, backfills incident, writes audit log, and toasts.
 	unlockReply := coord.HandleControl(ipc.Message{
 		Op:     ipc.OpUnlock,
-		Reason: "murph (tray)",
+		Reason: "alice (tray)",
 	})
 	if !unlockReply.OK || unlockReply.State == nil || unlockReply.State.GlobalState != state.StateNormal {
 		t.Fatalf("OpUnlock reply = %+v, want OK + NORMAL", unlockReply)
@@ -630,7 +630,7 @@ func TestCoordinatorBootWhileTrippedNoAutoWFP(t *testing.T) {
 	if err := json.Unmarshal(rawInc, &unlockedInc); err != nil {
 		t.Fatalf("parse unlocked incident: %v", err)
 	}
-	if unlockedInc.UnlockedAt == "" || unlockedInc.UnlockActor != "murph (tray)" {
+	if unlockedInc.UnlockedAt == "" || unlockedInc.UnlockActor != "alice (tray)" {
 		t.Fatalf("incident unlock fields not backfilled: %+v", unlockedInc)
 	}
 

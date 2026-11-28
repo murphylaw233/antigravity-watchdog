@@ -23,12 +23,12 @@ import (
 	"unicode/utf16"
 	"unsafe"
 
-	"github.com/murph/antigravity-watchdog/internal/config"
-	"github.com/murph/antigravity-watchdog/internal/engine"
-	"github.com/murph/antigravity-watchdog/internal/ipc"
-	"github.com/murph/antigravity-watchdog/internal/probe"
-	"github.com/murph/antigravity-watchdog/internal/state"
-	"github.com/murph/antigravity-watchdog/internal/transcript"
+	"github.com/murphylaw233/antigravity-watchdog/internal/config"
+	"github.com/murphylaw233/antigravity-watchdog/internal/engine"
+	"github.com/murphylaw233/antigravity-watchdog/internal/ipc"
+	"github.com/murphylaw233/antigravity-watchdog/internal/probe"
+	"github.com/murphylaw233/antigravity-watchdog/internal/state"
+	"github.com/murphylaw233/antigravity-watchdog/internal/transcript"
 	"golang.org/x/sys/windows"
 )
 

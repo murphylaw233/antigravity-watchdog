@@ -43,7 +43,7 @@ func TestStateSaveAtomicConcurrentReads(t *testing.T) {
 				st.TrippedAt = "2026-11-24T08:00:00Z"
 				st.InFlightConversations["conv-1"] = InFlightConversation{
 					StartedAt:      "2026-11-24T07:59:00Z",
-					TranscriptPath: `C:\Users\murph\.gemini\antigravity\brain\conv-1\.system_generated\logs\transcript.jsonl`,
+					TranscriptPath: `C:\Users\alice\.gemini\antigravity\brain\conv-1\.system_generated\logs\transcript.jsonl`,
 				}
 			}
 			st.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -127,7 +127,7 @@ func TestWriteAndUnlockIncident(t *testing.T) {
 			{
 				ConversationID: "conv-1",
 				LastStepIndex:  42,
-				TranscriptPath: `C:\Users\murph\.gemini\antigravity\brain\conv-1\.system_generated\logs\transcript.jsonl`,
+				TranscriptPath: `C:\Users\alice\.gemini\antigravity\brain\conv-1\.system_generated\logs\transcript.jsonl`,
 			},
 		},
 		ActionsTaken: IncidentActions{
@@ -148,7 +148,7 @@ func TestWriteAndUnlockIncident(t *testing.T) {
 	}
 
 	unlockTime := time.Date(2026, 11, 24, 8, 10, 0, 0, time.UTC)
-	if err := MarkIncidentUnlocked(incPath, "murph (tray)", unlockTime); err != nil {
+	if err := MarkIncidentUnlocked(incPath, "alice (tray)", unlockTime); err != nil {
 		t.Fatalf("MarkIncidentUnlocked failed: %v", err)
 	}
 
@@ -167,7 +167,7 @@ func TestWriteAndUnlockIncident(t *testing.T) {
 	if got.UnlockedAt != "2026-11-24T08:10:00Z" {
 		t.Errorf("unlocked_at mismatch: got %q", got.UnlockedAt)
 	}
-	if got.UnlockActor != "murph (tray)" {
+	if got.UnlockActor != "alice (tray)" {
 		t.Errorf("unlock_actor mismatch: got %q", got.UnlockActor)
 	}
 }

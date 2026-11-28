@@ -1,10 +1,13 @@
+param(
+    [string]$OutDir = ""
+)
+
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 try {
     $env:CGO_ENABLED = "0"
-    $env:GOPROXY = "off"
     $env:GOOS = "windows"
     $env:GOARCH = "amd64"
     if (-not $env:GOCACHE) {
@@ -21,7 +24,15 @@ try {
         throw "go build failed with exit code $LASTEXITCODE"
     }
 
-    $binDir = Join-Path $repoRoot "bin"
+    if ([string]::IsNullOrWhiteSpace($OutDir)) {
+        $binDir = Join-Path $repoRoot "bin"
+    }
+    elseif ([System.IO.Path]::IsPathRooted($OutDir)) {
+        $binDir = $OutDir
+    }
+    else {
+        $binDir = Join-Path $repoRoot $OutDir
+    }
     if (-not (Test-Path $binDir)) {
         New-Item -ItemType Directory -Path $binDir | Out-Null
     }

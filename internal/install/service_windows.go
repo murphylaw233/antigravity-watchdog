@@ -14,8 +14,8 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/murph/antigravity-watchdog/internal/config"
-	"github.com/murph/antigravity-watchdog/internal/state"
+	"github.com/murphylaw233/antigravity-watchdog/internal/config"
+	"github.com/murphylaw233/antigravity-watchdog/internal/state"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
@@ -37,6 +37,9 @@ type InstallOptions struct {
 	DataDir           string
 	WatchdogExePath   string
 	HookExePath       string
+	StageBinaries     bool
+	SourceWatchdogExe string
+	SourceHookExe     string
 	UserProfile       string
 	UserSID           string
 	StartNow          bool
@@ -56,6 +59,7 @@ type UninstallOptions struct {
 type installDeps struct {
 	resolveTargetUser  func(overrideProfile, overrideSID string) (string, string, error)
 	applyACLs          func(dataDir, userSID string) error
+	stopService        func(name string) error
 	registerService    func(name, exePath string, cfg mgr.Config, startNow bool, args ...string) error
 	unregisterService  func(name string) error
 	registerTrayTask   func(taskName, exePath, user string) error
@@ -66,6 +70,7 @@ func defaultInstallDeps() installDeps {
 	return installDeps{
 		resolveTargetUser:  ResolveTargetUser,
 		applyACLs:          EnsureProgramDataACLs,
+		stopService:        stopWindowsService,
 		registerService:    registerWindowsService,
 		unregisterService:  unregisterWindowsService,
 		registerTrayTask:   registerTrayScheduledTask,
@@ -145,6 +150,31 @@ func installWithDeps(opts InstallOptions, deps installDeps) error {
 		}
 	} else if err != nil {
 		return fmt.Errorf("stat state.json: %w", err)
+	}
+
+	if opts.StageBinaries {
+		srcWatchdog := strings.TrimSpace(opts.SourceWatchdogExe)
+		srcHook := strings.TrimSpace(opts.SourceHookExe)
+		if srcWatchdog == "" || srcHook == "" {
+			return errors.New("SourceWatchdogExe and SourceHookExe are required when StageBinaries is enabled")
+		}
+		needStop := !pathsEqualCaseInsensitive(srcWatchdog, opts.WatchdogExePath) ||
+			!pathsEqualCaseInsensitive(srcHook, opts.HookExePath)
+		if needStop {
+			stopFn := deps.stopService
+			if stopFn == nil {
+				stopFn = stopWindowsService
+			}
+			if err := stopFn(ServiceName); err != nil {
+				return fmt.Errorf("stop existing service before staging binaries: %w", err)
+			}
+		}
+		if err := stageExecutable(srcWatchdog, opts.WatchdogExePath); err != nil {
+			return fmt.Errorf("stage ag-watchdog.exe: %w", err)
+		}
+		if err := stageExecutable(srcHook, opts.HookExePath); err != nil {
+			return fmt.Errorf("stage ag-hook.exe: %w", err)
+		}
 	}
 
 	if err := deps.applyACLs(opts.DataDir, sid); err != nil {
@@ -286,6 +316,72 @@ func registerWindowsService(name, exePath string, cfg mgr.Config, startNow bool,
 	return nil
 }
 
+func pathsEqualCaseInsensitive(a, b string) bool {
+	absA, errA := filepath.Abs(strings.TrimSpace(a))
+	absB, errB := filepath.Abs(strings.TrimSpace(b))
+	if errA != nil {
+		absA = filepath.Clean(strings.TrimSpace(a))
+	}
+	if errB != nil {
+		absB = filepath.Clean(strings.TrimSpace(b))
+	}
+	return strings.EqualFold(absA, absB)
+}
+
+func stageExecutable(src, dst string) error {
+	if pathsEqualCaseInsensitive(src, dst) {
+		return nil
+	}
+	info, err := os.Stat(src)
+	if err != nil {
+		return fmt.Errorf("stat source executable %q: %w", src, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("source executable %q is a directory", src)
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return fmt.Errorf("read source executable %q: %w", src, err)
+	}
+	return writeFileAtomic(dst, data)
+}
+
+func stopWindowsService(name string) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("connect to Windows SCM: %w", err)
+	}
+	defer m.Disconnect()
+
+	s, err := m.OpenService(name)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+			return nil
+		}
+		return fmt.Errorf("open service %q: %w", name, err)
+	}
+	defer s.Close()
+
+	stopServiceWait(s)
+	return nil
+}
+
+func stopServiceWait(s *mgr.Service) {
+	status, err := s.Query()
+	if err != nil || status.State == svc.Stopped {
+		return
+	}
+	_, _ = s.Control(svc.Stop)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st, qErr := s.Query()
+		if qErr != nil || st.State == svc.Stopped {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
 func unregisterWindowsService(name string) error {
 	m, err := mgr.Connect()
 	if err != nil {
@@ -302,17 +398,7 @@ func unregisterWindowsService(name string) error {
 	}
 	defer s.Close()
 
-	if status, err := s.Query(); err == nil && status.State != svc.Stopped {
-		_, _ = s.Control(svc.Stop)
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			st, qErr := s.Query()
-			if qErr != nil || st.State == svc.Stopped {
-				break
-			}
-			time.Sleep(250 * time.Millisecond)
-		}
-	}
+	stopServiceWait(s)
 
 	if err := s.Delete(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
 		return fmt.Errorf("delete service %q: %w", name, err)
