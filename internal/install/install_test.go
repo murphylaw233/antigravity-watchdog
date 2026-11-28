@@ -1,11 +1,14 @@
 package install
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/murph/antigravity-watchdog/internal/config"
 	"github.com/murph/antigravity-watchdog/internal/state"
@@ -194,6 +197,60 @@ func TestResolveTargetUserValidation(t *testing.T) {
 	}, "", "")
 	if err != nil || detProfile != filepath.Clean(profileWithGemini) || detSID != validSID {
 		t.Fatalf("detector success failed: (%q, %q, %v)", detProfile, detSID, err)
+	}
+
+	// overrideSID without overrideProfile must reject when it mismatches detectedSID and ProfileList has no entry.
+	const otherSID = "S-1-5-21-100-200-300-1002"
+	_, _, err = resolveTargetUserWithHooks(
+		func() (string, string, error) { return profileWithGemini, validSID, nil },
+		func(string) (string, error) { return "", errors.New("not in ProfileList") },
+		"",
+		otherSID,
+	)
+	if err == nil || !strings.Contains(err.Error(), "--user-profile") {
+		t.Fatalf("expected --user-profile error for mismatched --user-sid, got: %v", err)
+	}
+
+	// overrideSID without overrideProfile succeeds when it matches detectedSID.
+	matchedProf, matchedSID, err := resolveTargetUserWithHooks(
+		func() (string, string, error) { return profileWithGemini, validSID, nil },
+		func(string) (string, error) { return "", errors.New("not in ProfileList") },
+		"",
+		validSID,
+	)
+	if err != nil || matchedProf != filepath.Clean(profileWithGemini) || matchedSID != validSID {
+		t.Fatalf("expected matching detectedSID to succeed, got (%q, %q, %v)", matchedProf, matchedSID, err)
+	}
+
+	// overrideSID without overrideProfile resolves via ProfileList lookup when present.
+	regProfile := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(regProfile, ".gemini"), 0o755); err != nil {
+		t.Fatalf("mkdir regProfile .gemini: %v", err)
+	}
+	gotRegProf, gotRegSID, err := resolveTargetUserWithHooks(
+		func() (string, string, error) { return profileWithGemini, validSID, nil },
+		func(s string) (string, error) {
+			if s == otherSID {
+				return regProfile, nil
+			}
+			return "", errors.New("not found")
+		},
+		"",
+		otherSID,
+	)
+	if err != nil || gotRegProf != filepath.Clean(regProfile) || gotRegSID != otherSID {
+		t.Fatalf("expected ProfileList lookup to resolve (%q, %q), got (%q, %q, %v)", regProfile, otherSID, gotRegProf, gotRegSID, err)
+	}
+
+	// ProfileList target lacking .gemini must still be rejected explicitly.
+	_, _, err = resolveTargetUserWithHooks(
+		func() (string, string, error) { return profileWithGemini, validSID, nil },
+		func(string) (string, error) { return profileMissingGemini, nil },
+		"",
+		otherSID,
+	)
+	if err == nil || !strings.Contains(err.Error(), "--user-profile") {
+		t.Fatalf("expected missing .gemini error from ProfileList lookup, got: %v", err)
 	}
 }
 
@@ -504,3 +561,122 @@ func TestInstallAndUninstallDryPathInTempDir(t *testing.T) {
 		t.Fatalf("other-plugin lost after uninstall")
 	}
 }
+
+func decodeUTF16LEWithBOM(t *testing.T, raw []byte) string {
+	t.Helper()
+	if len(raw) < 2 || raw[0] != 0xFF || raw[1] != 0xFE {
+		t.Fatalf("expected UTF-16LE BOM (0xFF 0xFE), got %v", raw[:min(4, len(raw))])
+	}
+	body := raw[2:]
+	if len(body)%2 != 0 {
+		t.Fatalf("odd UTF-16LE byte length: %d", len(body))
+	}
+	units := make([]uint16, len(body)/2)
+	for i := range units {
+		units[i] = binary.LittleEndian.Uint16(body[i*2:])
+	}
+	return string(utf16.Decode(units))
+}
+
+func TestRegisterTrayScheduledTaskXML(t *testing.T) {
+	t.Parallel()
+
+	const sampleSID = "S-1-5-21-100-200-300-1001"
+	exePath := `C:\Program Files\A&B\ag-watchdog.exe`
+
+	if _, err := BuildTrayTaskXML("", sampleSID); err == nil {
+		t.Fatalf("expected error for empty exePath")
+	}
+	if _, err := BuildTrayTaskXML(exePath, "invalid-sid"); err == nil {
+		t.Fatalf("expected error for invalid SID")
+	}
+
+	var (
+		gotCmd  string
+		gotArgs []string
+		xmlPath string
+		xmlText string
+	)
+	err := registerTrayScheduledTaskWithRunner(TrayTaskName, exePath, sampleSID, func(name string, args ...string) ([]byte, error) {
+		gotCmd = name
+		gotArgs = append([]string(nil), args...)
+		if len(args) >= 6 && args[4] == "/XML" {
+			xmlPath = args[5]
+			raw, readErr := os.ReadFile(xmlPath)
+			if readErr != nil {
+				return nil, readErr
+			}
+			xmlText = decodeUTF16LEWithBOM(t, raw)
+		}
+		return []byte("SUCCESS"), nil
+	})
+	if err != nil {
+		t.Fatalf("registerTrayScheduledTaskWithRunner failed: %v", err)
+	}
+
+	if gotCmd != "schtasks.exe" {
+		t.Fatalf("command = %q, want schtasks.exe", gotCmd)
+	}
+	if len(gotArgs) != 6 || gotArgs[0] != "/Create" || gotArgs[1] != "/F" || gotArgs[2] != "/TN" || gotArgs[3] != TrayTaskName || gotArgs[4] != "/XML" {
+		t.Fatalf("unexpected schtasks args: %v", gotArgs)
+	}
+	if _, statErr := os.Stat(xmlPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("temporary XML file %q was not cleaned up (stat err=%v)", xmlPath, statErr)
+	}
+
+	for _, want := range []string{
+		`<?xml version="1.0" encoding="UTF-16"?>`,
+		"<LogonTrigger>",
+		"<UserId>" + sampleSID + "</UserId>",
+		`<Principal id="Author">`,
+		"<LogonType>InteractiveToken</LogonType>",
+		"<Command>C:\\Program Files\\A&amp;B\\ag-watchdog.exe</Command>",
+		"<Arguments>tray</Arguments>",
+	} {
+		if !strings.Contains(xmlText, want) {
+			t.Fatalf("task XML missing %q:\n%s", want, xmlText)
+		}
+	}
+}
+
+func TestUnregisterTrayScheduledTaskErrors(t *testing.T) {
+	t.Parallel()
+
+	// Success.
+	err := unregisterTrayScheduledTaskWithRunner(TrayTaskName, func(name string, args ...string) ([]byte, error) {
+		if name != "schtasks.exe" || len(args) != 4 || args[0] != "/Delete" || args[1] != "/F" || args[2] != "/TN" || args[3] != TrayTaskName {
+			t.Fatalf("unexpected delete args: %s %v", name, args)
+		}
+		return []byte("SUCCESS"), nil
+	})
+	if err != nil {
+		t.Fatalf("expected nil on successful delete, got: %v", err)
+	}
+
+	// Task absent should be ignored.
+	for _, msg := range []string{
+		"ERROR: The system cannot find the file specified.",
+		`ERROR: The specified task name "AntigravityWatchdogTray" does not exist in the system.`,
+	} {
+		err := unregisterTrayScheduledTaskWithRunner(TrayTaskName, func(string, ...string) ([]byte, error) {
+			return []byte(msg), errors.New("exit status 1")
+		})
+		if err != nil {
+			t.Fatalf("expected nil for not-found message %q, got: %v", msg, err)
+		}
+	}
+
+	// Real errors (Access Denied / RPC unavailable) must be surfaced.
+	for _, msg := range []string{
+		"ERROR: Access is denied.",
+		"ERROR: The RPC server is unavailable.",
+	} {
+		err := unregisterTrayScheduledTaskWithRunner(TrayTaskName, func(string, ...string) ([]byte, error) {
+			return []byte(msg), errors.New("exit status 1")
+		})
+		if err == nil || !strings.Contains(err.Error(), msg) {
+			t.Fatalf("expected real error containing %q, got: %v", msg, err)
+		}
+	}
+}
+

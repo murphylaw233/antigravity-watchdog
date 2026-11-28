@@ -1,6 +1,9 @@
 package install
 
 import (
+	"bytes"
+	"encoding/binary"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf16"
 
 	"github.com/murph/antigravity-watchdog/internal/config"
 	"github.com/murph/antigravity-watchdog/internal/state"
@@ -275,36 +279,113 @@ func unregisterWindowsService(name string) error {
 	return nil
 }
 
-func resolveSchtasksUser(userOrSID string) string {
-	trimmed := strings.TrimSpace(userOrSID)
-	if trimmed == "" {
-		return ""
-	}
-	if sid, err := windows.StringToSid(trimmed); err == nil {
-		if account, domain, _, lookupErr := sid.LookupAccount(""); lookupErr == nil && account != "" {
-			if domain != "" {
-				return domain + `\` + account
-			}
-			return account
-		}
-	}
-	return trimmed
+type commandRunner func(name string, args ...string) ([]byte, error)
+
+func execCommandRunner(name string, args ...string) ([]byte, error) {
+	return exec.Command(name, args...).CombinedOutput()
 }
 
-func registerTrayScheduledTask(taskName, exePath, userOrSID string) error {
-	tr := fmt.Sprintf(`"%s" tray`, strings.Trim(strings.TrimSpace(exePath), `"`))
-	args := []string{
-		"/Create",
-		"/F",
-		"/TN", taskName,
-		"/SC", "ONLOGON",
-		"/TR", tr,
+// BuildTrayTaskXML constructs a UTF-16LE (with BOM) Task Scheduler XML definition
+// binding an InteractiveToken logon trigger to userSID.
+func BuildTrayTaskXML(exePath, userSID string) ([]byte, error) {
+	cleanExe := strings.Trim(strings.TrimSpace(exePath), `"`)
+	if cleanExe == "" {
+		return nil, errors.New("tray executable path must not be empty")
 	}
-	if ru := resolveSchtasksUser(userOrSID); ru != "" {
-		args = append(args, "/RU", ru)
+	parsedSID, err := windows.StringToSid(strings.TrimSpace(userSID))
+	if err != nil {
+		return nil, fmt.Errorf("invalid user SID %q for tray task: %w", userSID, err)
 	}
-	cmd := exec.Command("schtasks.exe", args...)
-	out, err := cmd.CombinedOutput()
+	sidStr := parsedSID.String()
+
+	escapedSID, err := xmlEscapeString(sidStr)
+	if err != nil {
+		return nil, err
+	}
+	escapedExe, err := xmlEscapeString(cleanExe)
+	if err != nil {
+		return nil, err
+	}
+
+	xmlDoc := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>%s</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>%s</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>%s</Command>
+      <Arguments>tray</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+`, escapedSID, escapedSID, escapedExe)
+
+	return encodeUTF16LEWithBOM(xmlDoc), nil
+}
+
+func xmlEscapeString(s string) (string, error) {
+	var buf bytes.Buffer
+	if err := xml.EscapeText(&buf, []byte(s)); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
+func encodeUTF16LEWithBOM(s string) []byte {
+	units := utf16.Encode([]rune(s))
+	out := make([]byte, 2+len(units)*2)
+	out[0] = 0xFF
+	out[1] = 0xFE
+	for i, u := range units {
+		binary.LittleEndian.PutUint16(out[2+i*2:], u)
+	}
+	return out
+}
+
+func registerTrayScheduledTask(taskName, exePath, userSID string) error {
+	return registerTrayScheduledTaskWithRunner(taskName, exePath, userSID, execCommandRunner)
+}
+
+func registerTrayScheduledTaskWithRunner(taskName, exePath, userSID string, run commandRunner) error {
+	xmlBytes, err := BuildTrayTaskXML(exePath, userSID)
+	if err != nil {
+		return err
+	}
+
+	tmpFile, err := os.CreateTemp("", "ag-watchdog-tray-*.xml")
+	if err != nil {
+		return fmt.Errorf("create temp task XML: %w", err)
+	}
+	xmlPath := tmpFile.Name()
+	defer os.Remove(xmlPath)
+
+	if _, err := tmpFile.Write(xmlBytes); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write temp task XML: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp task XML: %w", err)
+	}
+
+	out, err := run("schtasks.exe", "/Create", "/F", "/TN", taskName, "/XML", xmlPath)
 	if err != nil {
 		return fmt.Errorf("register scheduled task %q: %w (%s)", taskName, err, strings.TrimSpace(string(out)))
 	}
@@ -312,14 +393,32 @@ func registerTrayScheduledTask(taskName, exePath, userOrSID string) error {
 }
 
 func unregisterTrayScheduledTask(taskName string) error {
-	queryCmd := exec.Command("schtasks.exe", "/Query", "/TN", taskName)
-	if err := queryCmd.Run(); err != nil {
+	return unregisterTrayScheduledTaskWithRunner(taskName, execCommandRunner)
+}
+
+func unregisterTrayScheduledTaskWithRunner(taskName string, run commandRunner) error {
+	out, err := run("schtasks.exe", "/Delete", "/F", "/TN", taskName)
+	if err == nil {
 		return nil
 	}
-	delCmd := exec.Command("schtasks.exe", "/Delete", "/F", "/TN", taskName)
-	out, err := delCmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("delete scheduled task %q: %w (%s)", taskName, err, strings.TrimSpace(string(out)))
+	if isSchtasksNotFoundError(out) {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("delete scheduled task %q: %w (%s)", taskName, err, strings.TrimSpace(string(out)))
+}
+
+func isSchtasksNotFoundError(out []byte) bool {
+	msg := strings.ToLower(string(out))
+	for _, marker := range []string{
+		"cannot find the file specified",
+		"does not exist",
+		"not found",
+		"找不到指定的文件",
+		"不存在",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }

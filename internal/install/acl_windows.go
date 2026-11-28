@@ -8,17 +8,28 @@ import (
 	"strings"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 // ResolveTargetUser determines the target interactive user's profile path and SID.
 // It validates that <profile>\.gemini exists and never silently falls back to a
 // profile lacking .gemini.
 func ResolveTargetUser(overrideProfile, overrideSID string) (profile, sid string, err error) {
-	return resolveTargetUserWithDetector(detectInteractiveOrCurrentUser, overrideProfile, overrideSID)
+	return resolveTargetUserWithHooks(detectInteractiveOrCurrentUser, lookupProfilePathFromRegistry, overrideProfile, overrideSID)
 }
 
 func resolveTargetUserWithDetector(
 	detect func() (string, string, error),
+	overrideProfile, overrideSID string,
+) (profile, sid string, err error) {
+	return resolveTargetUserWithHooks(detect, func(string) (string, error) {
+		return "", errors.New("profile registry lookup disabled")
+	}, overrideProfile, overrideSID)
+}
+
+func resolveTargetUserWithHooks(
+	detect func() (string, string, error),
+	lookupProfileBySID func(sid string) (string, error),
 	overrideProfile, overrideSID string,
 ) (profile, sid string, err error) {
 	profile = strings.TrimSpace(overrideProfile)
@@ -34,7 +45,44 @@ func resolveTargetUserWithDetector(
 
 	var detectedProfile, detectedSID string
 	var detectErr error
-	if profile == "" || sid == "" {
+	needDetect := profile == "" || sid == ""
+
+	if profile == "" && sid != "" {
+		if regProfile, regErr := lookupProfileBySID(sid); regErr == nil && strings.TrimSpace(regProfile) != "" {
+			profile = filepath.Clean(regProfile)
+			if err := validateGeminiProfile(profile); err != nil {
+				return "", "", err
+			}
+			return profile, sid, nil
+		}
+		detectedProfile, detectedSID, detectErr = detect()
+		if detectErr != nil || strings.TrimSpace(detectedProfile) == "" || strings.TrimSpace(detectedSID) == "" {
+			return "", "", fmt.Errorf(
+				"could not resolve profile path for --user-sid %q (%v); please pass --user-profile explicitly",
+				sid, detectErr,
+			)
+		}
+		parsedDetectedSID, parseErr := windows.StringToSid(strings.TrimSpace(detectedSID))
+		if parseErr != nil {
+			return "", "", fmt.Errorf(
+				"could not verify detected user SID %q against --user-sid %q (%v); please pass --user-profile explicitly",
+				detectedSID, sid, parseErr,
+			)
+		}
+		if !strings.EqualFold(parsedDetectedSID.String(), sid) {
+			return "", "", fmt.Errorf(
+				"provided --user-sid %q does not match detected user SID %q and its ProfileList path could not be resolved; please pass --user-profile explicitly",
+				sid, parsedDetectedSID.String(),
+			)
+		}
+		profile = filepath.Clean(detectedProfile)
+		if err := validateGeminiProfile(profile); err != nil {
+			return "", "", err
+		}
+		return profile, sid, nil
+	}
+
+	if needDetect {
 		detectedProfile, detectedSID, detectErr = detect()
 	}
 
@@ -77,6 +125,30 @@ func resolveTargetUserWithDetector(
 		"could not resolve user SID for profile %q; please pass --user-sid explicitly",
 		profile,
 	)
+}
+
+func lookupProfilePathFromRegistry(sid string) (string, error) {
+	keyPath := `SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\` + sid
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, keyPath, registry.QUERY_VALUE)
+	if err != nil {
+		return "", err
+	}
+	defer k.Close()
+
+	val, valType, err := k.GetStringValue("ProfileImagePath")
+	if err != nil {
+		return "", err
+	}
+	if valType == registry.EXPAND_SZ || strings.Contains(val, "%") {
+		if expanded, expErr := registry.ExpandString(val); expErr == nil {
+			val = expanded
+		}
+	}
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return "", errors.New("empty ProfileImagePath")
+	}
+	return val, nil
 }
 
 func validateGeminiProfile(profile string) error {
