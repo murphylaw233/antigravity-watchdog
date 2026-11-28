@@ -107,10 +107,11 @@ type CoordinatorDeps struct {
 }
 
 type inFlightEntry struct {
-	startedAt      time.Time
-	lastLeaseAt    time.Time
-	lastActivityAt time.Time
-	transcriptPath string
+	startedAt         time.Time
+	lastLeaseAt       time.Time
+	lastActivityAt    time.Time
+	transcriptPath    string
+	stallFaultEmitted bool
 }
 
 // Coordinator orchestrates the four detection channels, three decoupled state machines,
@@ -153,8 +154,7 @@ type Coordinator struct {
 	probeFailCount   int
 	probeErrors      []string
 
-	lastChurnCount      int
-	procNetFaultEmitted bool
+	lastChurnCount int
 
 	pendingStage2     bool
 	stage2Deadline    time.Time
@@ -349,11 +349,11 @@ func (c *Coordinator) HandleHookEvent(msg ipc.Message) ipc.Reply {
 	if convID != "" {
 		if entry, ok := c.inFlight[convID]; ok {
 			entry.lastActivityAt = now
+			entry.stallFaultEmitted = false
 			if h.TranscriptPath != "" {
 				entry.transcriptPath = h.TranscriptPath
 			}
 		}
-		c.procNetFaultEmitted = false
 	}
 
 	switch h.HookEventName {
@@ -492,9 +492,6 @@ func (c *Coordinator) handleStopLocked(convID string, hookErr any, now time.Time
 
 		if errText := formatHookError(hookErr); errText != "" && !strings.HasPrefix(errText, "[Watchdog") {
 			c.behavior.OnToolFailure(convID, now)
-		}
-		if len(c.inFlight) == 0 {
-			c.procNetFaultEmitted = false
 		}
 		if wasInFlight {
 			c.saveStateLocked(now)
@@ -659,7 +656,7 @@ func (c *Coordinator) handleManualUnlockLocked(actorRaw string, now time.Time) i
 	}
 	c.churnTracker = procnet.NewChurnTracker(churnWin)
 	c.lastChurnCount = 0
-	c.procNetFaultEmitted = false
+	c.resetStallFaultFlagsLocked()
 
 	actor := nonEmptyOrDefault(strings.TrimSpace(actorRaw), "manual")
 	if incidentPath != "" {
@@ -770,8 +767,8 @@ func (c *Coordinator) pollTranscriptsLocked(now time.Time) {
 		if ev.ConversationID != "" {
 			if entry, ok := c.inFlight[ev.ConversationID]; ok {
 				entry.lastActivityAt = now
+				entry.stallFaultEmitted = false
 			}
-			c.procNetFaultEmitted = false
 		}
 
 		evAt := now
@@ -845,9 +842,6 @@ func (c *Coordinator) reclaimExpiredInFlightLocked(now time.Time) {
 			reclaimed = true
 			c.appendLogLocked(now, "WARN", fmt.Sprintf("reclaimed orphaned in-flight conversation %q after %s lease TTL", convID, DefaultLeaseTTL))
 		}
-	}
-	if len(c.inFlight) == 0 {
-		c.procNetFaultEmitted = false
 	}
 	if reclaimed {
 		c.saveStateLocked(now)
@@ -933,7 +927,7 @@ func (c *Coordinator) tickProcNetLocked(now time.Time) {
 		}
 	}
 
-	if !hasInFlight || c.breaker.State() == state.StateTripped || c.procNetFaultEmitted {
+	if !hasInFlight || c.breaker.State() == state.StateTripped {
 		return
 	}
 
@@ -945,16 +939,21 @@ func (c *Coordinator) tickProcNetLocked(now time.Time) {
 
 	silentConvID := ""
 	var maxSilent time.Duration
+	var stalledEntries []*inFlightEntry
 	ids := make([]string, 0, len(c.inFlight))
 	for convID := range c.inFlight {
 		ids = append(ids, convID)
 	}
 	sort.Strings(ids)
 	for _, convID := range ids {
-		silence := now.Sub(c.inFlight[convID].lastActivityAt)
-		if silence > stallDur && silence > maxSilent {
-			maxSilent = silence
-			silentConvID = convID
+		entry := c.inFlight[convID]
+		silence := now.Sub(entry.lastActivityAt)
+		if silence > stallDur {
+			stalledEntries = append(stalledEntries, entry)
+			if !entry.stallFaultEmitted && silence > maxSilent {
+				maxSilent = silence
+				silentConvID = convID
+			}
 		}
 	}
 	if silentConvID == "" {
@@ -968,7 +967,9 @@ func (c *Coordinator) tickProcNetLocked(now time.Time) {
 		return
 	}
 
-	c.procNetFaultEmitted = true
+	for _, entry := range stalledEntries {
+		entry.stallFaultEmitted = true
+	}
 	msg := fmt.Sprintf("in-flight conversation %s silent for %.0fs (probe_failing=%v, tcp443_churn=%d)",
 		silentConvID, maxSilent.Seconds(), probeFailing, c.lastChurnCount)
 	tr := c.breaker.OnFault(FaultSignal{
@@ -1035,7 +1036,7 @@ func (c *Coordinator) handleBreakerTransitionLocked(tr BreakerTransition, now ti
 		case state.StateNormal:
 			c.probeFailCount = 0
 			c.probeErrors = nil
-			c.procNetFaultEmitted = false
+			c.resetStallFaultFlagsLocked()
 			c.saveStateLocked(now)
 			c.appendLogLocked(now, "INFO", "HEALED back to NORMAL")
 			c.notifier.NotifyToast(ToastLevelInfo, "Watchdog 网络恢复", "网络观察期结束，已自动恢复 NORMAL 状态")
@@ -1045,6 +1046,12 @@ func (c *Coordinator) handleBreakerTransitionLocked(tr BreakerTransition, now ti
 
 	if tr.To == state.StateDegraded && !tr.Coalesced {
 		c.saveStateLocked(now)
+	}
+}
+
+func (c *Coordinator) resetStallFaultFlagsLocked() {
+	for _, entry := range c.inFlight {
+		entry.stallFaultEmitted = false
 	}
 }
 

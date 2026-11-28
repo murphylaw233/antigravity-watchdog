@@ -1284,3 +1284,138 @@ func TestCoordinatorConcurrentProbeDoesNotBlockHooks(t *testing.T) {
 	close(releaseProbe)
 	<-tickDone
 }
+
+func TestCoordinatorSilentStallIsolatedPerConversation(t *testing.T) {
+	t0 := time.Date(2026, 11, 24, 19, 0, 0, 0, time.UTC)
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	geminiRoot := filepath.Join(tmp, "gemini")
+	tpB := filepath.Join(geminiRoot, "antigravity", "brain", "conv-B", ".system_generated", "logs", "transcript.jsonl")
+
+	clk := newFakeClock(t0)
+	procMock := &mockProcNet{
+		procs: []procnet.ServerProcess{{PID: 444, ExePath: `C:\Antigravity\language_server.exe`, ParentPID: 1}},
+	}
+	procMock.SetTCP(444, []procnet.TCPEntry{
+		{LocalPort: 61001, RemoteAddr: 0x01010101, RemotePort: 443, State: procnet.TCPStateSynSent, OwningPID: 444},
+		{LocalPort: 61002, RemoteAddr: 0x01010101, RemotePort: 443, State: procnet.TCPStateSynSent, OwningPID: 444},
+		{LocalPort: 61003, RemoteAddr: 0x01010101, RemotePort: 443, State: procnet.TCPStateSynSent, OwningPID: 444},
+		{LocalPort: 61004, RemoteAddr: 0x01010101, RemotePort: 443, State: procnet.TCPStateSynSent, OwningPID: 444},
+	})
+
+	coord, err := NewCoordinator(newTestConfig(geminiRoot), dataDir, CoordinatorDeps{
+		WFP:      &mockWFP{},
+		ProcNet:  procMock,
+		Probe:    &mockProbeRunner{reachable: true},
+		Notifier: &mockNotifier{},
+		NowFn:    clk.Now,
+		BootTime: t0,
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator failed: %v", err)
+	}
+
+	// Start conv-A (will stall) and conv-B (stays active).
+	coord.HandleHookEvent(ipc.Message{
+		Op:   ipc.OpHookEvent,
+		Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-A"},
+	})
+	coord.HandleHookEvent(ipc.Message{
+		Op:   ipc.OpHookEvent,
+		Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-B", TranscriptPath: tpB},
+	})
+
+	// Keep conv-B active at +40s and +80s via PreToolUse.
+	clk.Advance(40 * time.Second)
+	coord.HandleHookEvent(ipc.Message{
+		Op: ipc.OpHookEvent,
+		Hook: &ipc.HookPayload{
+			HookEventName:  "PreToolUse",
+			ConversationID: "conv-B",
+			ToolCall:       &ipc.ToolCall{Name: "read_file", Args: map[string]any{"path": "a.go"}},
+		},
+	})
+	clk.Advance(40 * time.Second) // +80s
+	coord.HandleHookEvent(ipc.Message{
+		Op: ipc.OpHookEvent,
+		Hook: &ipc.HookPayload{
+			HookEventName:  "PreToolUse",
+			ConversationID: "conv-B",
+			ToolCall:       &ipc.ToolCall{Name: "read_file", Args: map[string]any{"path": "b.go"}},
+		},
+	})
+
+	// At +92s: conv-A has been silent 92s (> 90s) with 4 :443 sockets -> emits ChannelProcNet once -> DEGRADED.
+	coord.Tick(clk.Advance(12 * time.Second))
+	snap1 := coord.StateSnapshot()
+	if snap1.GlobalState != state.StateDegraded || len(snap1.RecentFaults) != 1 || snap1.RecentFaults[0].Source != string(ChannelProcNet) {
+		t.Fatalf("at +92s expected 1 ChannelProcNet fault in DEGRADED, got state=%s faults=%+v", snap1.GlobalState, snap1.RecentFaults)
+	}
+
+	// Unrelated conv-B sends PreToolUse and writes transcript.jsonl across +96s..+115s (past the 10s coalesce window).
+	// Neither event may reset conv-A's stallFaultEmitted flag or cause conv-A to emit a second fault.
+	clk.Advance(4 * time.Second) // +96s
+	coord.HandleHookEvent(ipc.Message{
+		Op: ipc.OpHookEvent,
+		Hook: &ipc.HookPayload{
+			HookEventName:  "PreToolUse",
+			ConversationID: "conv-B",
+			ToolCall:       &ipc.ToolCall{Name: "edit_file", Args: map[string]any{"path": "b.go"}},
+		},
+	})
+
+	clk.Advance(8 * time.Second) // +104s
+	appendTranscriptLine(t, tpB, map[string]any{
+		"step_index": 1,
+		"source":     "MODEL",
+		"type":       "PLANNER_RESPONSE",
+		"status":     "DONE",
+		"created_at": clk.Now().Format(time.RFC3339),
+	})
+	coord.Tick(clk.Now())
+
+	clk.Advance(11 * time.Second) // +115s (> 10s after +92s fault)
+	coord.HandleHookEvent(ipc.Message{
+		Op: ipc.OpHookEvent,
+		Hook: &ipc.HookPayload{
+			HookEventName:  "PreToolUse",
+			ConversationID: "conv-B",
+			ToolCall:       &ipc.ToolCall{Name: "read_file", Args: map[string]any{"path": "c.go"}},
+		},
+	})
+	coord.Tick(clk.Now())
+
+	snap2 := coord.StateSnapshot()
+	if snap2.GlobalState != state.StateDegraded || len(snap2.RecentFaults) != 1 {
+		t.Fatalf("conv-B activity must NOT re-trigger conv-A stall fault, got state=%s faults=%+v", snap2.GlobalState, snap2.RecentFaults)
+	}
+
+	// When conv-A itself reports activity (+116s) and then stalls again >90s (+207s), a new stall episode may fire.
+	clk.Advance(1 * time.Second) // +116s
+	coord.HandleHookEvent(ipc.Message{
+		Op: ipc.OpHookEvent,
+		Hook: &ipc.HookPayload{
+			HookEventName:  "PreToolUse",
+			ConversationID: "conv-A",
+			ToolCall:       &ipc.ToolCall{Name: "read_file", Args: map[string]any{"path": "d.go"}},
+		},
+	})
+	// Keep conv-B active past +207s while conv-A stalls a second time (and refresh :443 churn in 30s window).
+	clk.Advance(65 * time.Second) // +181s
+	coord.HandleHookEvent(ipc.Message{
+		Op:   ipc.OpHookEvent,
+		Hook: &ipc.HookPayload{HookEventName: "PostInvocation", ConversationID: "conv-B"},
+	})
+	procMock.SetTCP(444, []procnet.TCPEntry{
+		{LocalPort: 62001, RemoteAddr: 0x01010101, RemotePort: 443, State: procnet.TCPStateSynSent, OwningPID: 444},
+		{LocalPort: 62002, RemoteAddr: 0x01010101, RemotePort: 443, State: procnet.TCPStateSynSent, OwningPID: 444},
+		{LocalPort: 62003, RemoteAddr: 0x01010101, RemotePort: 443, State: procnet.TCPStateSynSent, OwningPID: 444},
+		{LocalPort: 62004, RemoteAddr: 0x01010101, RemotePort: 443, State: procnet.TCPStateSynSent, OwningPID: 444},
+	})
+	coord.Tick(clk.Advance(26 * time.Second)) // +207s: 91s since conv-A's +116s activity; 115s since first fault (<120s short window)
+
+	snap3 := coord.StateSnapshot()
+	if snap3.GlobalState != state.StateTripped || len(snap3.RecentFaults) != 2 {
+		t.Fatalf("new stall episode on conv-A after own activity should trip, got state=%s faults=%+v", snap3.GlobalState, snap3.RecentFaults)
+	}
+}
