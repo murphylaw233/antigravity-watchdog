@@ -53,9 +53,10 @@ const (
 	cmdIDExit             uint16 = 1006
 	cmdIDToggleMute       uint16 = 1007
 	cmdIDIgnoreLastTool   uint16 = 1008
-	cmdIDIgnoreLastConv   uint16 = 1009
-	cmdIDClearIgnores     uint16 = 1010
-	cmdIDResumeBase       uint16 = 2000
+	cmdIDIgnoreLastConv      uint16 = 1009
+	cmdIDClearIgnores        uint16 = 1010
+	cmdIDToggleBehaviorGuard uint16 = 1011
+	cmdIDResumeBase          uint16 = 2000
 	cmdIDUnignoreToolBase uint16 = 3000
 	cmdIDUnignoreConvBase uint16 = 3500
 
@@ -323,8 +324,13 @@ func BuildTrayMenuModel(
 		lastSuccessText = lastProbeSuccess.Local().Format("15:04:05")
 	}
 
+	bgSummary := "关"
+	if st.BehaviorGuardActive {
+		bgSummary = "开"
+	}
+
 	summaryLine1 := "[●] Antigravity Watchdog — 状态: " + stateSummary
-	summaryLine2 := fmt.Sprintf("在途拦截: %s | WFP 闸门: %s", inFlightSummary, wfpSummary)
+	summaryLine2 := fmt.Sprintf("在途拦截: %s | WFP 闸门: %s | 单任务保护: %s", inFlightSummary, wfpSummary, bgSummary)
 	probeLine := fmt.Sprintf("网络探针: %s (上次成功: %s)", probeState, lastSuccessText)
 	todayTokensLine := fmt.Sprintf("今日监控 Token: %s (只读估算)", formatTokenCount(todayTokens))
 
@@ -360,12 +366,18 @@ func BuildTrayMenuModel(
 	cleanIncident := strings.TrimSpace(latestIncident)
 	tooltip := buildTrayTooltip(st, probeState)
 
+	bgToggleText := "[ ] 单任务行为保护：已关闭 (仅防断网/额度，点击开启)"
+	if st.BehaviorGuardActive {
+		bgToggleText = "[✓] 单任务行为保护：已开启 (点击关闭，仅留断网/额度熔断)"
+	}
+
 	items := []TrayMenuItem{
 		{Kind: TrayItemInfo, Text: summaryLine1, Enabled: false},
 		{Kind: TrayItemInfo, Text: summaryLine2, Enabled: false},
 		{Kind: TrayItemSeparator},
 		{Kind: TrayItemAction, ID: cmdIDTrip, Text: "[!] 紧急停止全部 Agent (立即软熔断 + WFP 断网)", Enabled: true},
 		{Kind: TrayItemAction, ID: cmdIDUnlock, Text: "[✓] 手动解锁并恢复监控...", Enabled: true},
+		{Kind: TrayItemAction, ID: cmdIDToggleBehaviorGuard, Text: bgToggleText, Enabled: true, Checked: st.BehaviorGuardActive},
 		{
 			Kind:     TrayItemSubmenu,
 			Text:     fmt.Sprintf("[↺] 解除单会话暂停 (当前: %d 个)", len(pausedList)),
@@ -754,6 +766,8 @@ func resolveMenuCommand(model TrayMenuModel, cmdID uint16) (action string, convI
 		return "toggle_mute", "", ""
 	case cmdIDClearIgnores:
 		return "clear_ignores", "", ""
+	case cmdIDToggleBehaviorGuard:
+		return "toggle_behavior_guard", "", ""
 	}
 	for _, p := range model.PausedConversations {
 		if p.CommandID == cmdID {
@@ -1389,6 +1403,7 @@ func (tr *trayRuntime) applyStateObservation(st state.State, emitTransitionToast
 	changed := !wasInit ||
 		prev.GlobalState != st.GlobalState ||
 		prev.WFPGateActive != st.WFPGateActive ||
+		prev.BehaviorGuardActive != st.BehaviorGuardActive ||
 		prev.TripID != st.TripID ||
 		len(prev.InFlightConversations) != len(st.InFlightConversations) ||
 		len(prev.PausedConversations) != len(st.PausedConversations) ||
@@ -1477,6 +1492,9 @@ func pausedMapsEqual(a, b map[string]state.PausedConversation) bool {
 }
 
 func alertPrefsChanged(a, b state.AlertPreferences) bool {
+	if !boolPtrEqual(a.BehaviorGuardEnabled, b.BehaviorGuardEnabled) {
+		return true
+	}
 	if a.MuteBehaviorAlerts != b.MuteBehaviorAlerts {
 		return true
 	}
@@ -1497,6 +1515,16 @@ func alertPrefsChanged(a, b state.AlertPreferences) bool {
 		}
 	}
 	return false
+}
+
+func boolPtrEqual(a, b *bool) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
 }
 
 func lastToolAlertChanged(a, b *state.ToolAlertSummary) bool {
@@ -1887,6 +1915,9 @@ func (tr *trayRuntime) handleMenuCommand(model TrayMenuModel, cmdID uint16) {
 
 	case "toggle_mute":
 		tr.applyAlertPrefUpdate("切换静音状态失败", ipc.AlertPrefUpdate{Action: "toggle_mute"})
+
+	case "toggle_behavior_guard":
+		tr.applyAlertPrefUpdate("切换单任务保护失败", ipc.AlertPrefUpdate{Action: "toggle_behavior_guard"})
 
 	case "ignore_last_tool", "unignore_tool":
 		ipcAction := "ignore_tool"

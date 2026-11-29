@@ -10,6 +10,10 @@ import (
 
 func TestBehaviorRepeatToolAndActiveClock(t *testing.T) {
 	cfg := config.Default("", "").BehaviorGuard
+	if cfg.Enabled {
+		t.Fatalf("expected default BehaviorGuard.Enabled=false")
+	}
+	cfg.Enabled = true
 	t0 := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
 
 	t.Run("canonical_hash_ignores_key_order_and_nested_maps", func(t *testing.T) {
@@ -235,6 +239,7 @@ func TestBehaviorRepeatToolAndActiveClock(t *testing.T) {
 
 func TestBehaviorDualTokenBudgetsAndExtend(t *testing.T) {
 	cfg := config.Default("", "").BehaviorGuard
+	cfg.Enabled = true
 	t0 := time.Date(2026, 11, 24, 11, 0, 0, 0, time.UTC)
 
 	t.Run("total_tokens_50M_warn_pause_extend_and_reload", func(t *testing.T) {
@@ -306,6 +311,7 @@ func TestBehaviorDualTokenBudgetsAndExtend(t *testing.T) {
 
 func TestBehaviorProgressToolsInvocationsAndZeroDisabling(t *testing.T) {
 	cfg := config.Default("", "").BehaviorGuard
+	cfg.Enabled = true
 	t0 := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
 
 	t.Run("progress_tools_and_run_command_fingerprint", func(t *testing.T) {
@@ -448,11 +454,29 @@ func TestBehaviorProgressToolsInvocationsAndZeroDisabling(t *testing.T) {
 		if d := gDis.OnTokens("conv-dis", 999_999_999, 999_999_999, t0); d.Action != BehaviorNone {
 			t.Fatalf("disabled guard tokens = %+v, want NONE", d)
 		}
+
+		// Runtime SetEnabled toggles guard immediately.
+		gTog := NewBehaviorGuard(cfg)
+		if !gTog.Enabled() {
+			t.Fatal("expected initial Enabled()=true")
+		}
+		gTog.SetEnabled(false)
+		if gTog.Enabled() {
+			t.Fatal("expected Enabled()=false after SetEnabled(false)")
+		}
+		if d := gTog.OnTokens("conv-tog", 999_999_999, 999_999_999, t0); d.Action != BehaviorNone {
+			t.Fatalf("runtime-disabled guard tokens = %+v, want NONE", d)
+		}
+		gTog.SetEnabled(true)
+		if !gTog.Enabled() {
+			t.Fatal("expected Enabled()=true after SetEnabled(true)")
+		}
 	})
 }
 
 func TestBehaviorWarnDedupAndIndependentTokenMetrics(t *testing.T) {
 	cfg := config.Default("", "").BehaviorGuard
+	cfg.Enabled = true
 	t0 := time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC)
 
 	t.Run("invocations_80pct_warns_once_until_resume", func(t *testing.T) {

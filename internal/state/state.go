@@ -52,6 +52,7 @@ type PausedConversation struct {
 // AlertPreferences stores runtime mute and ignore rules for Domain C behavioral alerts.
 // Global network/auth/quota circuit-breaker alerts are never muted.
 type AlertPreferences struct {
+	BehaviorGuardEnabled *bool             `json:"behavior_guard_enabled,omitempty"`
 	MuteBehaviorAlerts   bool              `json:"mute_behavior_alerts,omitempty"`
 	IgnoredTools         []string          `json:"ignored_tools,omitempty"`
 	IgnoredConversations map[string]string `json:"ignored_conversations,omitempty"`
@@ -98,6 +99,7 @@ type State struct {
 	InFlightConversations map[string]InFlightConversation `json:"in_flight_conversations"`
 	PausedConversations   map[string]PausedConversation   `json:"paused_conversations"`
 	ConversationOverrides map[string]ConversationOverride `json:"conversation_overrides"`
+	BehaviorGuardActive   bool                            `json:"behavior_guard_active"`
 	AlertPreferences      AlertPreferences                `json:"alert_preferences,omitempty"`
 	LastToolAlert         *ToolAlertSummary               `json:"last_tool_alert,omitempty"`
 	RecentFaults          []FaultRecord                   `json:"recent_faults"`

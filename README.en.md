@@ -19,7 +19,7 @@ When Antigravity hits sustained network outages, API retry storms, fatal auth/qu
   2. Read-only incremental `transcript.jsonl` classifier (isolating network/auth/quota errors from normal tool errors and self-injected messages).
   3. Zero-quota adaptive HTTPS/TLS upstream probe (`8s` active / `60s` idle) aligned with user-session WinINET proxy / TUN routing.
   4. `language_server.exe` parent/path validation + `:443` TCP churn telemetry for silent mid-request hangs.
-- **Per-Conversation Behavioral Guardrails (Domain C)**: Detects repeated canonical SHA-256 tool calls (alerting cleanly at `10` calls and multiples `10/20/30...` within `300s` with project/prompt summary and one-click ignore by conversation, tool, or behavior-mute), prolonged lack of file/command progress, and dual token/invocation/active-time budgets without touching global network access.
+- **Per-Conversation Behavioral Guardrails (Domain C, OFF by default, one-click Tray/CLI toggle)**: Heavy workflows never get interrupted by invocation/time/token/tool caps out of the box (while Domain A network and Domain B `401`/`403`/`429` protection stay always active). Toggle anytime from the tray menu or `ag-watchdog.exe behavior on|off`; when enabled, detects repeated canonical SHA-256 tool calls (`10/20/30...` within `300s` with project/prompt summary and one-click ignore), prolonged lack of progress, and dual budgets without touching global network access.
 
 ---
 

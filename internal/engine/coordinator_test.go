@@ -218,6 +218,7 @@ func (p *mockProbeRunner) Calls() int {
 func newTestConfig(geminiRoot string) config.Config {
 	cfg := config.Default("", "")
 	cfg.GeminiRoot = geminiRoot
+	cfg.BehaviorGuard.Enabled = true
 	return cfg
 }
 
@@ -1861,5 +1862,120 @@ func TestCoordinatorAlertPreferencesAndConversationLabels(t *testing.T) {
 		len(repClear.State.AlertPreferences.IgnoredTools) != 0 ||
 		len(repClear.State.AlertPreferences.IgnoredConversations) != 0 {
 		t.Fatalf("clear_all did not reset prefs: %+v", repClear)
+	}
+}
+
+func TestCoordinatorBehaviorGuardToggleAndFloodSuppression(t *testing.T) {
+	t0 := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	geminiRoot := filepath.Join(tmp, "gemini")
+	clk := newFakeClock(t0)
+
+	// Verify config.Default leaves BehaviorGuard OFF out of the box.
+	defaultCfg := config.Default("", "")
+	defaultCfg.GeminiRoot = geminiRoot
+	defaultCfg.BehaviorGuard.BudgetMaxInvocations = 2
+	coord, err := NewCoordinator(defaultCfg, dataDir, CoordinatorDeps{
+		WFP:      &mockWFP{},
+		ProcNet:  &mockProcNet{},
+		Probe:    &mockProbeRunner{reachable: true},
+		Notifier: &mockNotifier{},
+		NowFn:    clk.Now,
+		BootTime: t0,
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator failed: %v", err)
+	}
+	if snap := coord.StateSnapshot(); snap.BehaviorGuardActive {
+		t.Fatalf("expected BehaviorGuardActive=false with default config")
+	}
+
+	// Exceeding invocations & repeat calls with default config does NOT pause when BehaviorGuard is OFF.
+	for i := 1; i <= 15; i++ {
+		clk.Advance(time.Second)
+		r := coord.HandleHookEvent(ipc.Message{
+			Op:   ipc.OpHookEvent,
+			Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-heavy", InvocationNum: i},
+		})
+		if r.Decision != ipc.DecisionAllow {
+			t.Fatalf("default config PreInvocation #%d = %+v, want allow", i, r)
+		}
+		tr := coord.HandleHookEvent(ipc.Message{
+			Op: ipc.OpHookEvent,
+			Hook: &ipc.HookPayload{
+				HookEventName:  "PreToolUse",
+				ConversationID: "conv-heavy",
+				ToolCall:       &ipc.ToolCall{Name: "read_file", Args: map[string]any{"path": "a.go"}},
+			},
+		})
+		if tr.Decision != ipc.DecisionAllow {
+			t.Fatalf("default config PreToolUse #%d = %+v, want allow", i, tr)
+		}
+		coord.HandleHookEvent(ipc.Message{
+			Op:   ipc.OpHookEvent,
+			Hook: &ipc.HookPayload{HookEventName: "Stop", ConversationID: "conv-heavy"},
+		})
+	}
+
+	// Enable BehaviorGuard at runtime -> hitting BudgetMaxInvocations pauses conv-budget and sets SuppressInject properly.
+	repOn := coord.HandleControl(ipc.Message{
+		Op:        ipc.OpUpdateAlertPrefs,
+		AlertPref: &ipc.AlertPrefUpdate{Action: "set_behavior_guard", Enabled: true},
+	})
+	if !repOn.OK || !repOn.State.BehaviorGuardActive {
+		t.Fatalf("set_behavior_guard(true) failed: %+v", repOn)
+	}
+	// Invocation 1 allowed, 2nd hits budget=2 -> 1st terminate has SuppressInject=false, 2nd..20th have SuppressInject=true!
+	if r1 := coord.HandleHookEvent(ipc.Message{Op: ipc.OpHookEvent, Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-budget"}}); r1.Decision != ipc.DecisionAllow {
+		t.Fatalf("conv-budget inv 1 = %+v, want allow", r1)
+	}
+	coord.HandleHookEvent(ipc.Message{Op: ipc.OpHookEvent, Hook: &ipc.HookPayload{HookEventName: "Stop", ConversationID: "conv-budget"}})
+
+	rFirstStop := coord.HandleHookEvent(ipc.Message{Op: ipc.OpHookEvent, Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-budget"}})
+	if rFirstStop.Decision != ipc.DecisionTerminate || rFirstStop.SuppressInject {
+		t.Fatalf("1st pause terminate = %+v, want DecisionTerminate with SuppressInject=false", rFirstStop)
+	}
+	for i := 2; i <= 10; i++ {
+		rDup := coord.HandleHookEvent(ipc.Message{Op: ipc.OpHookEvent, Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-budget"}})
+		if rDup.Decision != ipc.DecisionTerminate || !rDup.SuppressInject {
+			t.Fatalf("repeat pause terminate #%d = %+v, want DecisionTerminate with SuppressInject=true", i, rDup)
+		}
+	}
+
+	// Toggle BehaviorGuard OFF -> clears paused conversations immediately, persists across restart, and still allows global OpTrip.
+	repOff := coord.HandleControl(ipc.Message{
+		Op:        ipc.OpUpdateAlertPrefs,
+		AlertPref: &ipc.AlertPrefUpdate{Action: "toggle_behavior_guard"},
+	})
+	if !repOff.OK || repOff.State.BehaviorGuardActive || len(repOff.State.PausedConversations) != 0 {
+		t.Fatalf("toggle_behavior_guard OFF failed: %+v", repOff)
+	}
+	coord2, err := NewCoordinator(defaultCfg, dataDir, CoordinatorDeps{
+		WFP:      &mockWFP{},
+		ProcNet:  &mockProcNet{},
+		Probe:    &mockProbeRunner{reachable: true},
+		Notifier: &mockNotifier{},
+		NowFn:    clk.Now,
+		BootTime: clk.Now(),
+	})
+	if err != nil {
+		t.Fatalf("restart NewCoordinator failed: %v", err)
+	}
+	if snap := coord2.StateSnapshot(); snap.BehaviorGuardActive {
+		t.Fatalf("expected persisted BehaviorGuardActive=false across restart")
+	}
+
+	// Global OpTrip still trips and suppresses repeat inject after 1st notice!
+	if tripRep := coord2.HandleControl(ipc.Message{Op: ipc.OpTrip, Reason: "manual stop"}); !tripRep.OK {
+		t.Fatalf("OpTrip failed: %+v", tripRep)
+	}
+	t1 := coord2.HandleHookEvent(ipc.Message{Op: ipc.OpHookEvent, Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-trip-flood"}})
+	if t1.Decision != ipc.DecisionTerminate || t1.SuppressInject {
+		t.Fatalf("1st trip terminate = %+v, want SuppressInject=false", t1)
+	}
+	t2 := coord2.HandleHookEvent(ipc.Message{Op: ipc.OpHookEvent, Hook: &ipc.HookPayload{HookEventName: "PreInvocation", ConversationID: "conv-trip-flood"}})
+	if t2.Decision != ipc.DecisionTerminate || !t2.SuppressInject {
+		t.Fatalf("2nd trip terminate = %+v, want SuppressInject=true", t2)
 	}
 }

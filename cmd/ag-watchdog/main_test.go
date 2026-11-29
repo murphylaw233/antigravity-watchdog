@@ -72,4 +72,38 @@ func TestCLIStatusOfflineFallback(t *testing.T) {
 	if parsed.State.GlobalState != state.StateTripped || parsed.State.TripID != "trip-cli-1" {
 		t.Fatalf("unexpected parsed state: %+v", parsed.State)
 	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := runCLI([]string{"status", "--data-dir", dataDir, "--pipe", unusedPipe}, &stdout, &stderr); err != nil {
+		t.Fatalf("status text failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "BehaviorGuard: disabled") {
+		t.Fatalf("expected BehaviorGuard: disabled in status output, got %q", stdout.String())
+	}
+}
+
+func TestCLIBehaviorCommandValidationAndOfflineStatus(t *testing.T) {
+	dataDir := t.TempDir()
+	unusedPipe := `\\.\pipe\ag-watchdog-nonexistent-behavior-test`
+
+	st := state.Default()
+	st.BehaviorGuardActive = true
+	if err := state.SaveAtomic(filepath.Join(dataDir, "state.json"), st); err != nil {
+		t.Fatalf("SaveAtomic: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := runCLI([]string{"behavior", "status", "--data-dir", dataDir, "--pipe", unusedPipe}, &stdout, &stderr); err != nil {
+		t.Fatalf("behavior status failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "BehaviorGuard: enabled") {
+		t.Fatalf("unexpected behavior status output: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := runCLI([]string{"behavior", "invalid-mode"}, &stdout, &stderr); err == nil {
+		t.Fatal("expected error for unknown behavior action")
+	}
 }

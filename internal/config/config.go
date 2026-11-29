@@ -103,7 +103,7 @@ func Default(userProfile, userSID string) Config {
 			WFPEscalationDelaySec:   2,
 		},
 		BehaviorGuard: BehaviorGuardConfig{
-			Enabled:                 true,
+			Enabled:                 false,
 			RepeatToolWarnCount:     0,
 			RepeatToolWarnWindowSec: 60,
 			RepeatToolAskCount:      10,

@@ -78,10 +78,11 @@ type ToastAlert struct {
 	ToolName       string `json:"tool_name,omitempty"`
 }
 
-// AlertPrefUpdate mutates runtime Domain C mute or ignore preferences via OpUpdateAlertPrefs.
+// AlertPrefUpdate mutates runtime Domain C mute, ignore, or enabled preferences via OpUpdateAlertPrefs.
 type AlertPrefUpdate struct {
-	Action         string `json:"action"` // "toggle_mute", "set_mute", "ignore_tool", "unignore_tool", "ignore_conv", "unignore_conv", "clear_all"
+	Action         string `json:"action"` // "toggle_mute", "set_mute", "ignore_tool", "unignore_tool", "ignore_conv", "unignore_conv", "toggle_behavior_guard", "set_behavior_guard", "clear_all"
 	Mute           bool   `json:"mute,omitempty"`
+	Enabled        bool   `json:"enabled,omitempty"`
 	ToolName       string `json:"tool_name,omitempty"`
 	ConversationID string `json:"conversation_id,omitempty"`
 	Label          string `json:"label,omitempty"`
@@ -101,9 +102,10 @@ type Message struct {
 
 // Reply is the single-line JSON response envelope returned by the named pipe server.
 type Reply struct {
-	OK            bool         `json:"ok"`
-	Decision      string       `json:"decision,omitempty"`
-	Reason        string       `json:"reason,omitempty"`
+	OK             bool         `json:"ok"`
+	Decision       string       `json:"decision,omitempty"`
+	SuppressInject bool         `json:"suppress_inject,omitempty"`
+	Reason         string       `json:"reason,omitempty"`
 	UserMessage   string       `json:"user_message,omitempty"`
 	State         *state.State `json:"state,omitempty"`
 	Error         string       `json:"error,omitempty"`

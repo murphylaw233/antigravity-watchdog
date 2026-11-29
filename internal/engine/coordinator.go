@@ -175,6 +175,8 @@ type Coordinator struct {
 
 	alertPrefs    state.AlertPreferences
 	lastToolAlert *state.ToolAlertSummary
+	notifiedTrip  map[string]string
+	notifiedPause map[string]string
 	nextAlertID   uint64
 	alertRing     []ipc.ToastAlert
 }
@@ -248,6 +250,8 @@ func NewCoordinator(cfg config.Config, dataDir string, deps CoordinatorDeps) (*C
 		lastStepIndex:      make(map[string]int),
 		convTranscriptPath: make(map[string]string),
 		convMeta:           make(map[string]convMeta),
+		notifiedTrip:       make(map[string]string),
+		notifiedPause:      make(map[string]string),
 	}
 
 	if err := c.restoreInitialState(); err != nil {
@@ -278,6 +282,17 @@ func (c *Coordinator) restoreInitialState() error {
 		c.paused[convID] = p
 	}
 
+	effectiveBG := c.effectiveBehaviorGuardEnabledLocked()
+	c.behavior.SetEnabled(effectiveBG)
+	needSave := false
+	if !effectiveBG && len(c.paused) > 0 {
+		for convID := range c.paused {
+			c.behavior.ResumeConversation(convID, false, c.bootTime)
+		}
+		clear(c.paused)
+		needSave = true
+	}
+
 	for convID, inf := range st.InFlightConversations {
 		startedAt := c.bootTime
 		if inf.StartedAt != "" {
@@ -301,8 +316,11 @@ func (c *Coordinator) restoreInitialState() error {
 	if st.GlobalState == state.StateTripped {
 		c.lastIncidentPath = findIncidentPath(c.incidentsDir, st.TripID)
 		if st.WFPGateActive {
-			c.saveStateLocked(c.bootTime)
+			needSave = true
 		}
+	}
+	if needSave {
+		c.saveStateLocked(c.bootTime)
 	}
 	return nil
 }
@@ -402,22 +420,26 @@ func (c *Coordinator) handlePreInvocationLocked(convID, transcriptPath string, n
 	if c.breaker.State() == state.StateTripped {
 		snap := c.breaker.Snapshot()
 		return ipc.Reply{
-			OK:       true,
-			Decision: ipc.DecisionTerminate,
-			TripID:   snap.TripID,
-			Reason:   snap.TripReason,
+			OK:             true,
+			Decision:       ipc.DecisionTerminate,
+			SuppressInject: c.shouldSuppressTripInjectLocked(convID, snap.TripID),
+			TripID:         snap.TripID,
+			Reason:         snap.TripReason,
 		}
 	}
 
 	if convID != "" {
 		if p, paused := c.paused[convID]; paused {
-			return c.pausedTerminateReply(p.Reason)
+			rep := c.pausedTerminateReply(p.Reason)
+			rep.SuppressInject = c.shouldSuppressPauseInjectLocked(convID, p.PausedAt)
+			return rep
 		}
 
 		dec := c.behavior.OnInvocationStart(convID, now)
 		if dec.Action == BehaviorPause {
 			delete(c.inFlight, convID)
 			c.pauseConversationLocked(convID, dec.Reason, now)
+			c.notifiedPause[convID] = nonEmptyOrDefault(c.paused[convID].PausedAt, "paused")
 			return c.pausedTerminateReply(dec.Reason)
 		}
 		if dec.Action == BehaviorWarn {
@@ -452,16 +474,19 @@ func (c *Coordinator) handlePostInvocationLocked(convID string, now time.Time) i
 	if c.breaker.State() == state.StateTripped {
 		snap := c.breaker.Snapshot()
 		return ipc.Reply{
-			OK:       true,
-			Decision: ipc.DecisionTerminate,
-			TripID:   snap.TripID,
-			Reason:   snap.TripReason,
+			OK:             true,
+			Decision:       ipc.DecisionTerminate,
+			SuppressInject: c.shouldSuppressTripInjectLocked(convID, snap.TripID),
+			TripID:         snap.TripID,
+			Reason:         snap.TripReason,
 		}
 	}
 
 	if convID != "" {
 		if p, paused := c.paused[convID]; paused {
-			return c.pausedTerminateReply(p.Reason)
+			rep := c.pausedTerminateReply(p.Reason)
+			rep.SuppressInject = c.shouldSuppressPauseInjectLocked(convID, p.PausedAt)
+			return rep
 		}
 		if entry, ok := c.inFlight[convID]; ok {
 			entry.lastLeaseAt = now
@@ -719,6 +744,8 @@ func (c *Coordinator) handleManualUnlockLocked(actorRaw string, now time.Time) i
 		c.behavior.ResumeConversation(convID, false, now)
 	}
 	clear(c.paused)
+	clear(c.notifiedTrip)
+	clear(c.notifiedPause)
 
 	c.breaker.Unlock(now)
 	c.probeGen++
@@ -760,6 +787,7 @@ func (c *Coordinator) handleResumeConversationLocked(convIDRaw string, grantExtr
 
 	c.behavior.ResumeConversation(convID, grantExtra, now)
 	delete(c.paused, convID)
+	delete(c.notifiedPause, convID)
 	c.saveStateLocked(now)
 	c.appendLogLocked(now, "AUDIT", fmt.Sprintf("RESUME_CONVERSATION conv_id=%q grant_extra=%v", convID, grantExtra))
 	c.notifyToastLocked(now, ToastLevelInfo, "Watchdog 已恢复会话", fmt.Sprintf("%s 已解除暂停（追加预算：%v）", c.formatConvLabelLocked(convID), grantExtra))
@@ -1433,6 +1461,7 @@ func (c *Coordinator) buildStateLocked(now time.Time) state.State {
 		InFlightConversations: inFlight,
 		PausedConversations:   paused,
 		ConversationOverrides: c.behavior.Overrides(),
+		BehaviorGuardActive:   c.behavior.Enabled(),
 		AlertPreferences:      cloneAlertPrefs(c.alertPrefs),
 		LastToolAlert:         cloneToolAlert(c.lastToolAlert),
 		RecentFaults:          faults,
@@ -1535,6 +1564,14 @@ func (c *Coordinator) handleUpdateAlertPrefsLocked(upd *ipc.AlertPrefUpdate, now
 		if len(c.alertPrefs.IgnoredConversations) == 0 {
 			c.alertPrefs.IgnoredConversations = nil
 		}
+	case "toggle_behavior_guard":
+		next := !c.behavior.Enabled()
+		c.alertPrefs.BehaviorGuardEnabled = &next
+		c.applyBehaviorGuardEnabledLocked(next, now)
+	case "set_behavior_guard":
+		next := upd.Enabled
+		c.alertPrefs.BehaviorGuardEnabled = &next
+		c.applyBehaviorGuardEnabledLocked(next, now)
 	case "clear_all":
 		c.alertPrefs.MuteBehaviorAlerts = false
 		c.alertPrefs.IgnoredTools = nil
@@ -1546,12 +1583,72 @@ func (c *Coordinator) handleUpdateAlertPrefsLocked(upd *ipc.AlertPrefUpdate, now
 	c.behavior.SetRuntimeIgnores(c.alertPrefs.IgnoredTools, c.alertPrefs.IgnoredConversations)
 	c.saveStateLocked(now)
 	c.appendLogLocked(now, "AUDIT", fmt.Sprintf(
-		"ALERT_PREFS action=%q mute=%v ignored_tools=%d ignored_convs=%d",
-		action, c.alertPrefs.MuteBehaviorAlerts, len(c.alertPrefs.IgnoredTools), len(c.alertPrefs.IgnoredConversations),
+		"ALERT_PREFS action=%q behavior_guard=%v mute=%v ignored_tools=%d ignored_convs=%d",
+		action, c.behavior.Enabled(), c.alertPrefs.MuteBehaviorAlerts, len(c.alertPrefs.IgnoredTools), len(c.alertPrefs.IgnoredConversations),
 	))
 
 	st := c.buildStateLocked(now)
 	return ipc.Reply{OK: true, State: &st}
+}
+
+func (c *Coordinator) effectiveBehaviorGuardEnabledLocked() bool {
+	if c.alertPrefs.BehaviorGuardEnabled != nil {
+		return *c.alertPrefs.BehaviorGuardEnabled
+	}
+	return c.cfg.BehaviorGuard.Enabled
+}
+
+func (c *Coordinator) applyBehaviorGuardEnabledLocked(enabled bool, now time.Time) {
+	c.behavior.SetEnabled(enabled)
+	if !enabled {
+		pausedIDs := make([]string, 0, len(c.paused))
+		for convID := range c.paused {
+			pausedIDs = append(pausedIDs, convID)
+		}
+		sort.Strings(pausedIDs)
+		for _, convID := range pausedIDs {
+			c.behavior.ResumeConversation(convID, false, now)
+		}
+		clear(c.paused)
+		clear(c.notifiedPause)
+		c.notifyToastLocked(
+			now,
+			ToastLevelInfo,
+			"Watchdog 单任务保护已关闭",
+			"已关闭轮次/时长/Token/重复工具掐断（仅保留断网与 401/403/429 熔断），原暂停会话已放行",
+		)
+		return
+	}
+	c.notifyToastLocked(
+		now,
+		ToastLevelInfo,
+		"Watchdog 单任务保护已开启",
+		"已开启单会话轮次/时长/Token/重复工具保护",
+	)
+}
+
+func (c *Coordinator) shouldSuppressTripInjectLocked(convID, tripID string) bool {
+	if convID == "" {
+		return false
+	}
+	key := nonEmptyOrDefault(tripID, "tripped")
+	if c.notifiedTrip[convID] == key {
+		return true
+	}
+	c.notifiedTrip[convID] = key
+	return false
+}
+
+func (c *Coordinator) shouldSuppressPauseInjectLocked(convID, pausedAt string) bool {
+	if convID == "" {
+		return false
+	}
+	key := nonEmptyOrDefault(pausedAt, "paused")
+	if c.notifiedPause[convID] == key {
+		return true
+	}
+	c.notifiedPause[convID] = key
+	return false
 }
 
 func (c *Coordinator) recordConvMetaLocked(convID string, h *ipc.HookPayload) {
@@ -1677,6 +1774,10 @@ func containsIgnoreCase(items []string, target string) bool {
 func cloneAlertPrefs(src state.AlertPreferences) state.AlertPreferences {
 	out := state.AlertPreferences{
 		MuteBehaviorAlerts: src.MuteBehaviorAlerts,
+	}
+	if src.BehaviorGuardEnabled != nil {
+		v := *src.BehaviorGuardEnabled
+		out.BehaviorGuardEnabled = &v
 	}
 	if len(src.IgnoredTools) > 0 {
 		out.IgnoredTools = append([]string(nil), src.IgnoredTools...)

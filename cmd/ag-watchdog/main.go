@@ -57,6 +57,8 @@ func runCLI(args []string, stdout, stderr io.Writer) error {
 		return cmdTrip(args[1:], stdout, stderr)
 	case "unlock":
 		return cmdUnlock(args[1:], stdout, stderr)
+	case "behavior":
+		return cmdBehavior(args[1:], stdout, stderr)
 	case "verify-wfp":
 		return cmdVerifyWFP(args[1:], stdout, stderr)
 	case "_wfp-probe-target":
@@ -79,6 +81,7 @@ Subcommands:
   status             Show current Watchdog state (IPC with state.json fallback)
   trip               Trigger immediate manual emergency stop (Stage 1 + Stage 2 WFP)
   unlock             Unlock global TRIPPED latch or resume a single paused conversation
+  behavior           Enable, disable, or inspect Domain C single-conversation guardrails (on|off|status)
   verify-wfp         Run safe self-test verifying dynamic WFP + SetTcpEntry isolation
   _wfp-probe-target  Internal disposable probe target used by verify-wfp`)
 }
@@ -401,6 +404,11 @@ func printHumanStatus(w io.Writer, source string, online bool, st state.State) {
 	_, _ = fmt.Fprintf(w, "Source:       %s (online=%v)\n", source, online)
 	_, _ = fmt.Fprintf(w, "GlobalState:  %s\n", st.GlobalState)
 	_, _ = fmt.Fprintf(w, "WFPGate:      %v\n", st.WFPGateActive)
+	bgState := "disabled"
+	if st.BehaviorGuardActive {
+		bgState = "enabled"
+	}
+	_, _ = fmt.Fprintf(w, "BehaviorGuard: %s\n", bgState)
 	if st.TripID != "" || st.TripCategory != "" || st.TripReason != "" {
 		_, _ = fmt.Fprintf(w, "Trip:         id=%s category=%s reason=%q at=%s\n", st.TripID, st.TripCategory, st.TripReason, st.TrippedAt)
 	}
@@ -536,6 +544,97 @@ func cmdUnlock(args []string, stdout, stderr io.Writer) error {
 	}
 	_, _ = fmt.Fprintf(stdout, "Unlocked: state=%s\n", globalState)
 	return nil
+}
+
+func cmdBehavior(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("behavior", stderr)
+	dataDir := fs.String("data-dir", ui.DefaultDataDir, "Watchdog data directory")
+	pipeName := fs.String("pipe", ipc.PipeName, "Named pipe path")
+
+	var action string
+	parseArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+		parseArgs = args[1:]
+	}
+	if err := fs.Parse(parseArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if action == "" {
+		if fs.NArg() == 1 {
+			action = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+		} else if fs.NArg() > 1 {
+			return fmt.Errorf("unexpected positional arguments: %v (usage: ag-watchdog behavior <on|off|status>)", fs.Args())
+		}
+	} else if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+
+	resolvedPipe := resolvePipeName(*pipeName)
+	switch action {
+	case "", "status":
+		reply, ipcErr := ipc.Call(resolvedPipe, ipc.Message{Op: ipc.OpStatus}, 500*time.Millisecond)
+		var active bool
+		var src string
+		if ipcErr == nil && reply.OK && reply.State != nil {
+			active = reply.State.BehaviorGuardActive
+			src = "ipc (online)"
+		} else {
+			statePath := filepath.Join(resolveDataDir(*dataDir), "state.json")
+			st, loadErr := state.Load(statePath)
+			if loadErr != nil {
+				return fmt.Errorf("behavior status unavailable (service offline: %v; state.json: %v)", ipcErr, loadErr)
+			}
+			active = st.BehaviorGuardActive
+			src = "state.json (service offline)"
+		}
+		label := "disabled"
+		if active {
+			label = "enabled"
+		}
+		_, _ = fmt.Fprintf(stdout, "BehaviorGuard: %s (source=%s)\n", label, src)
+		return nil
+
+	case "on", "enable", "true":
+		reply, err := ipc.Call(resolvedPipe, ipc.Message{
+			Op: ipc.OpUpdateAlertPrefs,
+			AlertPref: &ipc.AlertPrefUpdate{
+				Action:  "set_behavior_guard",
+				Enabled: true,
+			},
+		}, 2*time.Second)
+		if err != nil {
+			return fmt.Errorf("behavior on IPC call failed: %w", err)
+		}
+		if !reply.OK {
+			return fmt.Errorf("behavior on rejected: %s", reply.Error)
+		}
+		_, _ = fmt.Fprintln(stdout, "BehaviorGuard: enabled")
+		return nil
+
+	case "off", "disable", "false":
+		reply, err := ipc.Call(resolvedPipe, ipc.Message{
+			Op: ipc.OpUpdateAlertPrefs,
+			AlertPref: &ipc.AlertPrefUpdate{
+				Action:  "set_behavior_guard",
+				Enabled: false,
+			},
+		}, 2*time.Second)
+		if err != nil {
+			return fmt.Errorf("behavior off IPC call failed: %w", err)
+		}
+		if !reply.OK {
+			return fmt.Errorf("behavior off rejected: %s", reply.Error)
+		}
+		_, _ = fmt.Fprintln(stdout, "BehaviorGuard: disabled")
+		return nil
+
+	default:
+		return fmt.Errorf("unknown behavior action %q (expected on, off, or status)", action)
+	}
 }
 
 func cmdVerifyWFP(args []string, stdout, stderr io.Writer) error {

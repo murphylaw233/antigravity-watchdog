@@ -98,6 +98,20 @@ func normalizeToolName(toolName string) string {
 	return strings.ToLower(strings.TrimSpace(toolName))
 }
 
+// SetEnabled updates whether Domain C per-conversation guardrails are active at runtime.
+func (g *BehaviorGuard) SetEnabled(enabled bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.cfg.Enabled = enabled
+}
+
+// Enabled reports whether Domain C per-conversation guardrails are currently active.
+func (g *BehaviorGuard) Enabled() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.cfg.Enabled
+}
+
 // SetRuntimeIgnores replaces the runtime repeat-tool ignore sets from AlertPreferences.
 func (g *BehaviorGuard) SetRuntimeIgnores(tools []string, convs map[string]string) {
 	g.mu.Lock()

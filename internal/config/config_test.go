@@ -71,8 +71,8 @@ func TestConfigDefaultMatchesSpec(t *testing.T) {
 	}
 
 	bg := cfg.BehaviorGuard
-	if !bg.Enabled {
-		t.Errorf("expected behavior_guard.enabled=true")
+	if bg.Enabled {
+		t.Errorf("expected behavior_guard.enabled=false by default")
 	}
 	if bg.RepeatToolWarnCount != 0 || bg.RepeatToolWarnWindowSec != 60 {
 		t.Errorf("unexpected repeat tool warn config: %+v", bg)

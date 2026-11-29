@@ -323,3 +323,63 @@ func TestHookClientUTF8BOMStdinAndState(t *testing.T) {
 		t.Fatalf("BOM PreToolUse while TRIPPED decision = %v, want deny", m["decision"])
 	}
 }
+
+func TestHookClientSuppressInjectPreventsChatFlooding(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Online TRIPPED with SuppressInject=true -> silent terminate (no injectSteps).
+	trippedPath := filepath.Join(dir, "tripped.json")
+	stTrip := state.Default()
+	stTrip.GlobalState = state.StateTripped
+	stTrip.TripID = "trip-flood"
+	stTrip.TripReason = "network outage"
+	if err := state.SaveAtomic(trippedPath, stTrip); err != nil {
+		t.Fatalf("SaveAtomic tripped: %v", err)
+	}
+
+	var nextReply ipc.Reply
+	pipeName := fmt.Sprintf(`\\.\pipe\ag-hook-suppress-%d`, os.Getpid())
+	ln, err := ipc.ListenOn(pipeName, testPipeSDDL(t), func(msg ipc.Message) ipc.Reply {
+		return nextReply
+	})
+	if err != nil {
+		t.Fatalf("ListenOn: %v", err)
+	}
+	defer ln.Close()
+
+	nextReply = ipc.Reply{OK: true, Decision: ipc.DecisionTerminate, SuppressInject: true}
+	outTripSilent := Process([]byte(`{"hookEventName":"PreInvocation","conversationId":"c-flood"}`), trippedPath, pipeName, 300*time.Millisecond)
+	if string(outTripSilent) != `{"terminationBehavior":"terminate"}` {
+		t.Fatalf("online TRIPPED SuppressInject=true = %s, want silent terminate", string(outTripSilent))
+	}
+
+	// 2. Online PAUSED: SuppressInject=false -> injectSteps + terminate; SuppressInject=true -> silent terminate; DecisionAllow -> {}.
+	pausedPath := filepath.Join(dir, "paused.json")
+	stPause := state.Default()
+	stPause.PausedConversations["c-pause"] = state.PausedConversation{
+		Reason:   "invocation budget exceeded",
+		PausedAt: "2026-11-29T10:00:00Z",
+	}
+	if err := state.SaveAtomic(pausedPath, stPause); err != nil {
+		t.Fatalf("SaveAtomic paused: %v", err)
+	}
+
+	nextReply = ipc.Reply{OK: true, Decision: ipc.DecisionTerminate, SuppressInject: false, Reason: "invocation budget exceeded"}
+	outPauseFirst := Process([]byte(`{"hookEventName":"PreInvocation","conversationId":"c-pause"}`), pausedPath, pipeName, 300*time.Millisecond)
+	assertTerminateWithContains(t, outPauseFirst, "invocation budget exceeded")
+
+	nextReply = ipc.Reply{OK: true, Decision: ipc.DecisionTerminate, SuppressInject: true}
+	outPauseRepeat := Process([]byte(`{"hookEventName":"PreInvocation","conversationId":"c-pause"}`), pausedPath, pipeName, 300*time.Millisecond)
+	if string(outPauseRepeat) != `{"terminationBehavior":"terminate"}` {
+		t.Fatalf("online PAUSED SuppressInject=true = %s, want silent terminate", string(outPauseRepeat))
+	}
+
+	nextReply = ipc.Reply{OK: true, Decision: ipc.DecisionAllow}
+	outPauseUnblocked := Process([]byte(`{"hookEventName":"PreInvocation","conversationId":"c-pause"}`), pausedPath, pipeName, 300*time.Millisecond)
+	assertEmptyJSON(t, outPauseUnblocked)
+
+	// 3. Offline PAUSED -> still fail-closed with injectSteps + terminate.
+	offlinePipe := fmt.Sprintf(`\\.\pipe\ag-hook-suppress-offline-%d`, os.Getpid())
+	outOffline := Process([]byte(`{"hookEventName":"PreInvocation","conversationId":"c-pause"}`), pausedPath, offlinePipe, 300*time.Millisecond)
+	assertTerminateWithContains(t, outOffline, "invocation budget exceeded")
+}

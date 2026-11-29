@@ -34,7 +34,7 @@ func TestBuildTrayMenuModelAllStates(t *testing.T) {
 		if !strings.Contains(model.SummaryLine1, "状态: 正常") {
 			t.Fatalf("unexpected SummaryLine1: %q", model.SummaryLine1)
 		}
-		if model.SummaryLine2 != "在途拦截: 未触发 | WFP 闸门: 关闭" {
+		if model.SummaryLine2 != "在途拦截: 未触发 | WFP 闸门: 关闭 | 单任务保护: 关" {
 			t.Fatalf("unexpected SummaryLine2: %q", model.SummaryLine2)
 		}
 		if model.ProbeLine != "网络探针: 未知 (上次成功: 无)" {
@@ -73,7 +73,7 @@ func TestBuildTrayMenuModelAllStates(t *testing.T) {
 		if !strings.Contains(model.SummaryLine1, "波动观察中") {
 			t.Fatalf("unexpected SummaryLine1: %q", model.SummaryLine1)
 		}
-		if model.SummaryLine2 != "在途拦截: 观察中 | WFP 闸门: 关闭" {
+		if model.SummaryLine2 != "在途拦截: 观察中 | WFP 闸门: 关闭 | 单任务保护: 关" {
 			t.Fatalf("unexpected SummaryLine2: %q", model.SummaryLine2)
 		}
 		wantProbe := fmt.Sprintf("网络探针: 可达 (上次成功: %s)", lastOK.Local().Format("15:04:05"))
@@ -112,7 +112,7 @@ func TestBuildTrayMenuModelAllStates(t *testing.T) {
 		if !strings.Contains(model.SummaryLine1, "已熔断") || !strings.Contains(model.SummaryLine1, engine.CategoryNetworkConsecutive) {
 			t.Fatalf("unexpected SummaryLine1: %q", model.SummaryLine1)
 		}
-		if model.SummaryLine2 != "在途拦截: 已锁定全部会话 | WFP 闸门: 开启" {
+		if model.SummaryLine2 != "在途拦截: 已锁定全部会话 | WFP 闸门: 开启 | 单任务保护: 关" {
 			t.Fatalf("unexpected SummaryLine2: %q", model.SummaryLine2)
 		}
 		if !strings.HasPrefix(model.ProbeLine, "网络探针: 不可达 (上次成功: ") {
@@ -267,6 +267,7 @@ func TestStandaloneCoordinatorIPCRoundTrip(t *testing.T) {
 	}
 
 	cfg := config.Default(t.TempDir(), userSID)
+	cfg.BehaviorGuard.Enabled = true
 	cfg.AntigravityServerExeName = "nonexistent-test-language-server.exe"
 	cfg.Probe.Endpoints = nil
 
@@ -640,6 +641,7 @@ func TestServiceTrayModeRelaysBehaviorAlertsOverOpStatus(t *testing.T) {
 	dataDir := t.TempDir()
 	userSID := currentUserSIDForTest(t)
 	cfg := config.Default(t.TempDir(), userSID)
+	cfg.BehaviorGuard.Enabled = true
 	cfg.AntigravityServerExeName = "nonexistent-test-language-server.exe"
 	cfg.Probe.Endpoints = nil
 
@@ -816,5 +818,26 @@ func TestBuildTrayMenuModelAlertPrefsSubmenuAndLabels(t *testing.T) {
 	action, _, _ = resolveMenuCommand(model, cmdIDClearIgnores)
 	if action != "clear_ignores" {
 		t.Fatalf("resolve cmdIDClearIgnores = %q", action)
+	}
+
+	// Verify BehaviorGuard toggle item reflects OFF -> ON states cleanly.
+	bgOffItem := findMenuItemByID(t, model.Items, cmdIDToggleBehaviorGuard)
+	if bgOffItem.Checked || !strings.Contains(bgOffItem.Text, "已关闭") {
+		t.Fatalf("expected unchecked OFF behavior guard menu item, got %+v", bgOffItem)
+	}
+	action, _, _ = resolveMenuCommand(model, cmdIDToggleBehaviorGuard)
+	if action != "toggle_behavior_guard" {
+		t.Fatalf("resolve cmdIDToggleBehaviorGuard = %q", action)
+	}
+
+	stOn := st
+	stOn.BehaviorGuardActive = true
+	modelOn := BuildTrayMenuModel(stOn, true, true, time.Now(), "", 0)
+	if !strings.Contains(modelOn.SummaryLine2, "单任务保护: 开") {
+		t.Fatalf("expected SummaryLine2 with 单任务保护: 开, got %q", modelOn.SummaryLine2)
+	}
+	bgOnItem := findMenuItemByID(t, modelOn.Items, cmdIDToggleBehaviorGuard)
+	if !bgOnItem.Checked || !strings.Contains(bgOnItem.Text, "已开启") {
+		t.Fatalf("expected checked ON behavior guard menu item, got %+v", bgOnItem)
 	}
 }
