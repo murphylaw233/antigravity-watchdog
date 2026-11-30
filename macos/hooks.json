@@ -4,21 +4,21 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node ./bin/ag-hook.mjs",
+        "command": "./scripts/run-hook.sh",
         "timeout": 3
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node ./bin/ag-hook.mjs",
+        "command": "./scripts/run-hook.sh",
         "timeout": 3
       }
     ],
     "PostInvocation": [
       {
         "type": "command",
-        "command": "node ./bin/ag-hook.mjs",
+        "command": "./scripts/run-hook.sh",
         "timeout": 3
       }
     ],
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node ./bin/ag-hook.mjs",
+            "command": "./scripts/run-hook.sh",
             "timeout": 3
           }
         ]
@@ -37,7 +37,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "node ./bin/ag-hook.mjs",
+        "command": "./scripts/run-hook.sh",
         "timeout": 3
       }
     ]

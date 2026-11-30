@@ -30,16 +30,34 @@ for arg in "$@"; do
 done
 
 NODE_BIN="${WATCHDOG_NODE_BIN:-$(command -v node || true)}"
-if [[ -z "${NODE_BIN}" ]]; then
+if [[ -z "${NODE_BIN}" || ! -x "${NODE_BIN}" ]]; then
   echo "Error: Node.js (>= 18) not found in PATH." >&2
   exit 1
 fi
+NODE_MAJOR="$("${NODE_BIN}" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+if [[ "${NODE_MAJOR}" -lt 18 ]]; then
+  echo "Error: Node.js >= 18 is required (found v$("${NODE_BIN}" -v 2>/dev/null || echo unknown) at ${NODE_BIN})." >&2
+  exit 1
+fi
+
+xml_escape() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' -e "s/'/\&apos;/g"
+}
 
 INSTALL_DIR="${TARGET_DIR}"
 if [[ "${NO_COPY}" -eq 1 ]]; then
   INSTALL_DIR="${SRC_DIR}"
+  mkdir -p "$(dirname "${TARGET_DIR}")"
+  if [[ ! -e "${TARGET_DIR}" || -L "${TARGET_DIR}" ]]; then
+    ln -sfn "${SRC_DIR}" "${TARGET_DIR}"
+  else
+    echo "Warning: ${TARGET_DIR} already exists as a directory; Antigravity may still load hooks from it instead of ${SRC_DIR}." >&2
+  fi
 else
   mkdir -p "$(dirname "${TARGET_DIR}")"
+  if [[ -L "${TARGET_DIR}" ]]; then
+    rm -f "${TARGET_DIR}"
+  fi
   if [[ "$(cd "${SRC_DIR}" && pwd -P)" != "$(mkdir -p "${TARGET_DIR}" && cd "${TARGET_DIR}" && pwd -P)" ]]; then
     echo "Installing plugin files to ${TARGET_DIR}..."
     rsync -a --delete \
@@ -53,6 +71,15 @@ fi
 
 chmod +x "${INSTALL_DIR}/bin/ag-watchdog.mjs" "${INSTALL_DIR}/bin/ag-hook.mjs" "${INSTALL_DIR}/scripts/"*.sh
 mkdir -p "${DATA_DIR}/incidents" "${LAUNCH_DIR}"
+chmod 700 "${DATA_DIR}" "${DATA_DIR}/incidents"
+printf '%s\n' "${NODE_BIN}" > "${DATA_DIR}/node_bin"
+chmod 600 "${DATA_DIR}/node_bin"
+
+CLI_PATH="${INSTALL_DIR}/bin/ag-watchdog.mjs"
+ESC_NODE_BIN="$(xml_escape "${NODE_BIN}")"
+ESC_CLI_PATH="$(xml_escape "${CLI_PATH}")"
+ESC_DATA_DIR="$(xml_escape "${DATA_DIR}")"
+ESC_TRAY_BIN="$(xml_escape "${INSTALL_DIR}/tray/AntigravityWatchdogTray.app/Contents/MacOS/AntigravityWatchdogTray")"
 
 if [[ "${NO_TRAY}" -eq 0 ]]; then
   if command -v swiftc >/dev/null 2>&1; then
@@ -72,14 +99,16 @@ cat > "${DAEMON_PLIST}" <<EOF
   <string>com.antigravity.watchdog.mac</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${NODE_BIN}</string>
-    <string>${INSTALL_DIR}/bin/ag-watchdog.mjs</string>
+    <string>${ESC_NODE_BIN}</string>
+    <string>${ESC_CLI_PATH}</string>
     <string>daemon</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>WATCHDOG_DATA_DIR</key>
+    <string>${ESC_DATA_DIR}</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -90,9 +119,9 @@ cat > "${DAEMON_PLIST}" <<EOF
   <key>ProcessType</key>
   <string>Background</string>
   <key>StandardOutPath</key>
-  <string>${DATA_DIR}/launchd.log</string>
+  <string>${ESC_DATA_DIR}/launchd.log</string>
   <key>StandardErrorPath</key>
-  <string>${DATA_DIR}/launchd.log</string>
+  <string>${ESC_DATA_DIR}/launchd.log</string>
 </dict>
 </plist>
 EOF
@@ -111,12 +140,16 @@ if [[ "${NO_TRAY}" -eq 0 ]]; then
   <string>com.antigravity.watchdog.mac.tray</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${INSTALL_DIR}/tray/AntigravityWatchdogTray.app/Contents/MacOS/AntigravityWatchdogTray</string>
+    <string>${ESC_TRAY_BIN}</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>WATCHDOG_NODE_BIN</key>
-    <string>${NODE_BIN}</string>
+    <string>${ESC_NODE_BIN}</string>
+    <key>WATCHDOG_DATA_DIR</key>
+    <string>${ESC_DATA_DIR}</string>
+    <key>WATCHDOG_CLI_PATH</key>
+    <string>${ESC_CLI_PATH}</string>
   </dict>
   <key>LimitLoadToSessionType</key>
   <string>Aqua</string>
@@ -130,9 +163,9 @@ if [[ "${NO_TRAY}" -eq 0 ]]; then
   <key>ProcessType</key>
   <string>Interactive</string>
   <key>StandardOutPath</key>
-  <string>${DATA_DIR}/tray.log</string>
+  <string>${ESC_DATA_DIR}/tray.log</string>
   <key>StandardErrorPath</key>
-  <string>${DATA_DIR}/tray.log</string>
+  <string>${ESC_DATA_DIR}/tray.log</string>
 </dict>
 </plist>
 EOF

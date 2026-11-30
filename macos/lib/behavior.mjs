@@ -42,7 +42,11 @@ export class BehaviorGuard {
           c.paused = false;
           c.pauseReason = '';
           c.pauseMetric = '';
+          c.pausedAt = '';
           c.toolCalls.clear();
+          c.toolStreaks.clear();
+          c.toolLastAskStreak.clear();
+          c.toolLastWarnStreak.clear();
           releasedConversations.push(convId);
         }
       }
@@ -65,7 +69,11 @@ export class BehaviorGuard {
         paused: false,
         pauseReason: '',
         pauseMetric: '',
+        pausedAt: '',
         toolCalls: new Map(),
+        toolStreaks: new Map(),
+        toolLastAskStreak: new Map(),
+        toolLastWarnStreak: new Map(),
         seenCmds: new Set(),
         override: {},
       };
@@ -84,6 +92,7 @@ export class BehaviorGuard {
       c.paused = true;
       c.pauseReason = p.reason || '已软暂停';
       c.pauseMetric = p.metric || 'persisted';
+      c.pausedAt = p.pausedAt || '';
     }
   }
 
@@ -123,10 +132,10 @@ export class BehaviorGuard {
   effectiveLimits(c) {
     const ov = c.override || {};
     return {
-      maxActiveMin: ov.maxActiveMin || this.cfg.budgetMaxActiveMin,
-      maxInvocations: ov.maxInvocations || this.cfg.budgetMaxInvocations,
-      maxTotalTokens: ov.maxTotalTokens || this.cfg.budgetMaxTotalTokens,
-      maxUncachedTokens: ov.maxUncachedTokens || this.cfg.budgetMaxUncachedTokens,
+      maxActiveMin: ov.maxActiveMin ?? this.cfg.budgetMaxActiveMin,
+      maxInvocations: ov.maxInvocations ?? this.cfg.budgetMaxInvocations,
+      maxTotalTokens: ov.maxTotalTokens ?? this.cfg.budgetMaxTotalTokens,
+      maxUncachedTokens: ov.maxUncachedTokens ?? this.cfg.budgetMaxUncachedTokens,
     };
   }
 
@@ -135,43 +144,49 @@ export class BehaviorGuard {
     const activeMin = this.liveActiveMs(c, nowMs) / 60_000;
     const noProgressMin = (this.liveActiveMs(c, nowMs) - c.progressAnchorMs) / 60_000;
 
-    if (c.invocations > lim.maxInvocations) {
+    if (lim.maxInvocations > 0 && c.invocations >= lim.maxInvocations) {
       return this.pauseConv(c, 'budget_invocations', `单会话调用轮数达到上限 (${c.invocations}/${lim.maxInvocations})`, nowMs);
     }
-    if (activeMin >= lim.maxActiveMin) {
+    if (lim.maxActiveMin > 0 && activeMin >= lim.maxActiveMin) {
       return this.pauseConv(c, 'budget_active_min', `单会话活跃时长达到上限 (${activeMin.toFixed(1)}/${lim.maxActiveMin} 分钟)`, nowMs);
     }
-    if (c.totalTokens >= lim.maxTotalTokens) {
+    if (lim.maxTotalTokens > 0 && c.totalTokens >= lim.maxTotalTokens) {
       return this.pauseConv(c, 'budget_total_tokens', `单会话总 Token 达到上限 (${c.totalTokens})`, nowMs);
     }
-    if (c.uncachedTokens >= lim.maxUncachedTokens) {
+    if (lim.maxUncachedTokens > 0 && c.uncachedTokens >= lim.maxUncachedTokens) {
       return this.pauseConv(c, 'budget_uncached_tokens', `单会话未命中缓存 Token 达到上限 (${c.uncachedTokens})`, nowMs);
     }
-    if (noProgressMin >= this.cfg.noProgressPauseMin && c.invocationsSinceProgress >= 20) {
+    if (this.cfg.noProgressPauseMin > 0 && noProgressMin >= this.cfg.noProgressPauseMin && c.invocationsSinceProgress >= 20) {
       return this.pauseConv(c, 'no_progress', `连续 ${noProgressMin.toFixed(1)} 分钟（${c.invocationsSinceProgress} 轮）无文件修改或新进展`, nowMs);
     }
     return { action: BEHAVIOR_NONE, reason: '', metric: '' };
   }
 
   pauseConv(c, metric, reason, nowMs) {
+    this.closeTurn(c, nowMs);
     c.paused = true;
     c.pauseMetric = metric;
     c.pauseReason = reason;
     c.pausedAt = new Date(nowMs).toISOString();
-    return { action: BEHAVIOR_PAUSE, reason, metric };
+    return { action: BEHAVIOR_PAUSE, reason, metric, pausedAt: c.pausedAt };
   }
 
   onInvocationStart(convId, nowMs = Date.now()) {
     if (!this.cfg.enabled || !convId) return { action: BEHAVIOR_NONE };
     const c = this.getOrCreate(convId);
     if (c.inFlight) this.closeTurn(c, nowMs);
-    if (c.paused) return { action: BEHAVIOR_PAUSE, reason: c.pauseReason, metric: c.pauseMetric };
+    if (c.paused) return { action: BEHAVIOR_PAUSE, reason: c.pauseReason, metric: c.pauseMetric, pausedAt: c.pausedAt };
 
     c.invocations += 1;
     c.invocationsSinceProgress += 1;
     c.inFlight = true;
     c.inFlightSince = nowMs;
-    return this.checkBudgets(c, nowMs);
+    const dec = this.checkBudgets(c, nowMs);
+    if (dec.action === BEHAVIOR_PAUSE) {
+      c.inFlight = false;
+      c.inFlightSince = 0;
+    }
+    return dec;
   }
 
   onStop(convId, nowMs = Date.now()) {
@@ -208,30 +223,81 @@ export class BehaviorGuard {
 
     const askWinMs = this.cfg.repeatToolAskWindowSec * 1000;
     const warnWinMs = this.cfg.repeatToolWarnWindowSec * 1000;
-    const list = (c.toolCalls.get(fp) || []).filter((t) => nowMs - t <= Math.max(askWinMs, warnWinMs));
-    list.push(nowMs);
-    c.toolCalls.set(fp, list);
+    const maxWinMs = Math.max(askWinMs, warnWinMs);
+    if (maxWinMs > 0) {
+      const list = (c.toolCalls.get(fp) || []).filter((t) => {
+        const d = nowMs - t;
+        return d >= 0 && d < maxWinMs;
+      });
+      list.push(nowMs);
+      c.toolCalls.set(fp, list);
 
-    const askCount = list.filter((t) => nowMs - t <= askWinMs).length;
-    const warnCount = list.filter((t) => nowMs - t <= warnWinMs).length;
+      if (list.length <= 1) {
+        c.toolStreaks.set(fp, 1);
+        c.toolLastAskStreak.delete(fp);
+        c.toolLastWarnStreak.delete(fp);
+      } else {
+        c.toolStreaks.set(fp, (c.toolStreaks.get(fp) || 0) + 1);
+      }
+      const streak = c.toolStreaks.get(fp);
 
-    if (
-      this.cfg.repeatToolAskCount > 0 &&
-      askCount >= this.cfg.repeatToolAskCount &&
-      askCount % this.cfg.repeatToolAskCount === 0
-    ) {
-      return {
-        action: BEHAVIOR_FORCE_ASK,
-        metric: 'repeat_tool_ask',
-        reason: `[Watchdog] ${this.cfg.repeatToolAskWindowSec}s 内已连续 ${askCount} 次重复调用相同工具 (${toolName})，请确认是否继续。`,
-      };
-    }
-    if (this.cfg.repeatToolWarnCount > 0 && warnCount >= this.cfg.repeatToolWarnCount) {
-      return {
-        action: BEHAVIOR_WARN,
-        metric: 'repeat_tool_warn',
-        reason: `[Watchdog 预警] ${this.cfg.repeatToolWarnWindowSec}s 内已重复调用 ${toolName} ${warnCount} 次。`,
-      };
+      if (this.cfg.repeatToolAskCount > 0 && askWinMs > 0) {
+        const askCount = list.filter((t) => {
+          const d = nowMs - t;
+          return d >= 0 && d < askWinMs;
+        }).length;
+        if (askCount >= this.cfg.repeatToolAskCount) {
+          const lastAsk = c.toolLastAskStreak.get(fp) || 0;
+          if (lastAsk === 0) {
+            c.toolStreaks.set(fp, askCount);
+            c.toolLastAskStreak.set(fp, askCount);
+            return {
+              action: BEHAVIOR_FORCE_ASK,
+              metric: 'repeat_tool_ask',
+              count: askCount,
+              reason: `[Watchdog] ${this.cfg.repeatToolAskWindowSec}s 内已连续 ${askCount} 次重复调用相同工具 (${toolName})，请确认是否继续。`,
+            };
+          }
+          if (streak - lastAsk >= this.cfg.repeatToolAskCount) {
+            c.toolLastAskStreak.set(fp, streak);
+            return {
+              action: BEHAVIOR_FORCE_ASK,
+              metric: 'repeat_tool_ask',
+              count: streak,
+              reason: `[Watchdog] ${this.cfg.repeatToolAskWindowSec}s 内已连续 ${streak} 次重复调用相同工具 (${toolName})，请确认是否继续。`,
+            };
+          }
+          return { action: BEHAVIOR_NONE };
+        }
+      }
+
+      if (this.cfg.repeatToolWarnCount > 0 && warnWinMs > 0) {
+        const warnCount = list.filter((t) => {
+          const d = nowMs - t;
+          return d >= 0 && d < warnWinMs;
+        }).length;
+        if (warnCount >= this.cfg.repeatToolWarnCount) {
+          const lastWarn = c.toolLastWarnStreak.get(fp) || 0;
+          if (lastWarn === 0) {
+            c.toolLastWarnStreak.set(fp, streak);
+            return {
+              action: BEHAVIOR_WARN,
+              metric: 'repeat_tool_warn',
+              count: warnCount,
+              reason: `[Watchdog 预警] ${this.cfg.repeatToolWarnWindowSec}s 内已重复调用 ${toolName} ${warnCount} 次。`,
+            };
+          }
+          if (streak - lastWarn >= this.cfg.repeatToolWarnCount) {
+            c.toolLastWarnStreak.set(fp, streak);
+            return {
+              action: BEHAVIOR_WARN,
+              metric: 'repeat_tool_warn',
+              count: streak,
+              reason: `[Watchdog 预警] ${this.cfg.repeatToolWarnWindowSec}s 内已重复调用 ${toolName} ${streak} 次。`,
+            };
+          }
+        }
+      }
     }
     return { action: BEHAVIOR_NONE };
   }
@@ -241,17 +307,21 @@ export class BehaviorGuard {
     c.paused = false;
     c.pauseReason = '';
     c.pauseMetric = '';
+    c.pausedAt = '';
     c.progressAnchorMs = this.liveActiveMs(c, nowMs);
     c.invocationsSinceProgress = 0;
     c.toolCalls.clear();
+    c.toolStreaks.clear();
+    c.toolLastAskStreak.clear();
+    c.toolLastWarnStreak.clear();
     if (grantExtraBudget) {
-      const ratio = 1 + (this.cfg.budgetExtendRatio || 0.5);
+      const ratio = this.cfg.budgetExtendRatio ?? 0.5;
       const lim = this.effectiveLimits(c);
       c.override = {
-        maxActiveMin: Math.ceil(lim.maxActiveMin * ratio),
-        maxInvocations: Math.ceil(lim.maxInvocations * ratio),
-        maxTotalTokens: Math.ceil(lim.maxTotalTokens * ratio),
-        maxUncachedTokens: Math.ceil(lim.maxUncachedTokens * ratio),
+        maxActiveMin: lim.maxActiveMin > 0 ? Math.ceil(lim.maxActiveMin + this.cfg.budgetMaxActiveMin * ratio) : 0,
+        maxInvocations: lim.maxInvocations > 0 ? Math.ceil(lim.maxInvocations + this.cfg.budgetMaxInvocations * ratio) : 0,
+        maxTotalTokens: lim.maxTotalTokens > 0 ? Math.ceil(lim.maxTotalTokens + this.cfg.budgetMaxTotalTokens * ratio) : 0,
+        maxUncachedTokens: lim.maxUncachedTokens > 0 ? Math.ceil(lim.maxUncachedTokens + this.cfg.budgetMaxUncachedTokens * ratio) : 0,
         noProgressResetAt: new Date(nowMs).toISOString(),
       };
     }

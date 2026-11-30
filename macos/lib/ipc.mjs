@@ -2,8 +2,15 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 
+const MAX_IPC_LINE_BYTES = 256 * 1024;
+
+function ensurePrivateDir(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(dirPath, 0o700); } catch { /* ignore */ }
+}
+
 export function startIpcServer(socketPath, onMessage) {
-  fs.mkdirSync(path.dirname(socketPath), { recursive: true });
+  ensurePrivateDir(path.dirname(socketPath));
   try {
     if (fs.existsSync(socketPath)) fs.unlinkSync(socketPath);
   } catch { /* ignore */ }
@@ -13,6 +20,10 @@ export function startIpcServer(socketPath, onMessage) {
     conn.setEncoding('utf8');
     conn.on('data', (chunk) => {
       buf += chunk;
+      if (Buffer.byteLength(buf, 'utf8') > MAX_IPC_LINE_BYTES && !buf.includes('\n')) {
+        conn.destroy();
+        return;
+      }
       let idx;
       while ((idx = buf.indexOf('\n')) !== -1) {
         const line = buf.slice(0, idx).trim();
@@ -38,9 +49,18 @@ export function startIpcServer(socketPath, onMessage) {
   });
 
   return new Promise((resolve, reject) => {
-    server.once('error', reject);
+    const onBootError = (err) => reject(err);
+    server.once('error', onBootError);
     server.listen(socketPath, () => {
-      try { fs.chmodSync(socketPath, 0o600); } catch { /* ignore */ }
+      server.removeListener('error', onBootError);
+      server.on('error', (err) => {
+        console.error(`[watchdog] IPC server error: ${err?.message || err}`);
+      });
+      try {
+        fs.chmodSync(socketPath, 0o600);
+      } catch (err) {
+        console.error(`[watchdog] Failed to set 0600 permissions on ${socketPath}: ${err?.message || err}`);
+      }
       resolve(server);
     });
   });

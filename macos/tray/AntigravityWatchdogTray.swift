@@ -41,7 +41,12 @@ final class WatchdogClient {
         } else {
             self.nodeBin = "/usr/bin/node"
         }
-        self.cliPath = "\(home)/.gemini/config/plugins/antigravity-watchdog-mac/bin/ag-watchdog.mjs"
+        let envCli = ProcessInfo.processInfo.environment["WATCHDOG_CLI_PATH"]
+        if let envCli = envCli, !envCli.isEmpty {
+            self.cliPath = envCli
+        } else {
+            self.cliPath = "\(home)/.gemini/config/plugins/antigravity-watchdog-mac/bin/ag-watchdog.mjs"
+        }
     }
 
     func sendIpc(_ payload: [String: Any], timeoutSec: Int = 2) -> [String: Any]? {
@@ -53,6 +58,9 @@ final class WatchdogClient {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         if fd < 0 { return nil }
         defer { Darwin.close(fd) }
+
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
         var tv = timeval(tv_sec: timeoutSec, tv_usec: 0)
         _ = withUnsafePointer(to: &tv) { ptr in
@@ -107,13 +115,21 @@ final class WatchdogClient {
     }
 
     func runCliFallback(_ args: [String]) {
+        guard FileManager.default.isExecutableFile(atPath: nodeBin),
+              FileManager.default.fileExists(atPath: cliPath) else {
+            return
+        }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: nodeBin)
         proc.arguments = [cliPath] + args
-        proc.standardOutput = Pipe()
-        proc.standardError = Pipe()
-        try? proc.run()
-        proc.waitUntilExit()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            return
+        }
     }
 
     func fetchSnapshot() -> WatchdogSnapshot {
@@ -181,8 +197,14 @@ final class WatchdogClient {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         proc.arguments = ["kickstart", "-k", "gui/\(uid)/com.antigravity.watchdog.mac"]
-        try? proc.run()
-        proc.waitUntilExit()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+        } catch {
+            return
+        }
     }
 }
 
@@ -203,6 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let unlockItem = NSMenuItem(title: "手动解锁并恢复监控...", action: #selector(manualUnlock), keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        signal(SIGPIPE, SIG_IGN)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         setupMenu()
         statusItem.menu = menu
@@ -441,11 +464,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openLogFile() {
-        NSWorkspace.shared.open(URL(fileURLWithPath: client.logPath))
+        if FileManager.default.fileExists(atPath: client.logPath) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: client.logPath))
+        } else {
+            NSWorkspace.shared.open(URL(fileURLWithPath: client.dataDir))
+        }
     }
 
     @objc private func openConfigFile() {
-        NSWorkspace.shared.open(URL(fileURLWithPath: client.configPath))
+        if FileManager.default.fileExists(atPath: client.configPath) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: client.configPath))
+        } else {
+            NSWorkspace.shared.open(URL(fileURLWithPath: client.dataDir))
+        }
     }
 
     @objc private func restartDaemon() {

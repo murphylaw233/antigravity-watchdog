@@ -10,7 +10,9 @@ import { defaultConfig, getPaths } from '../lib/config.mjs';
 import { saveStateAtomic, loadState, STATE_NORMAL, STATE_DEGRADED, STATE_TRIPPED } from '../lib/state.mjs';
 import { classifyLine, KIND_IGNORE_SELF, KIND_FATAL_AUTH, KIND_FATAL_QUOTA, KIND_NETWORK_FAULT, KIND_NON_NETWORK_EXCLUDED, KIND_SUCCESS_TURN } from '../lib/classifier.mjs';
 import { NetworkBreaker } from '../lib/breaker.mjs';
-import { BehaviorGuard, canonicalToolHash, BEHAVIOR_WARN, BEHAVIOR_FORCE_ASK, BEHAVIOR_PAUSE } from '../lib/behavior.mjs';
+import { BehaviorGuard, canonicalToolHash, BEHAVIOR_NONE, BEHAVIOR_WARN, BEHAVIOR_FORCE_ASK, BEHAVIOR_PAUSE } from '../lib/behavior.mjs';
+import { TranscriptTailer } from '../lib/tailer.mjs';
+import { parseProxyUrl } from '../lib/probe.mjs';
 import { processHookStdin } from '../bin/ag-hook.mjs';
 import { WatchdogCoordinator } from '../bin/ag-watchdog.mjs';
 import { startIpcServer, callIpc } from '../lib/ipc.mjs';
@@ -97,16 +99,39 @@ test('Domain C BehaviorGuard: off by default, 300s/10x multiples force_ask, invo
   assert.equal(bgWarn.onToolUse('c-warn', 'run_command', { cmd: 'ls' }, t0 + 2000).action, 'NONE');
   assert.equal(bgWarn.onToolUse('c-warn', 'run_command', { cmd: 'ls' }, t0 + 3000).action, BEHAVIOR_WARN);
 
-  // Budget pause at 4th invocation (> 3)
+  // Budget pause at 3rd invocation (>= 3)
   assert.equal(bg.onInvocationStart('c2', t0).action, 'NONE');
   assert.equal(bg.onInvocationStart('c2', t0 + 1000).action, 'NONE');
-  assert.equal(bg.onInvocationStart('c2', t0 + 2000).action, 'NONE');
-  assert.equal(bg.onInvocationStart('c2', t0 + 3000).action, BEHAVIOR_PAUSE);
+  assert.equal(bg.onInvocationStart('c2', t0 + 2000).action, BEHAVIOR_PAUSE);
 
-  // Resume with +50% budget -> maxInvocations becomes ceil(3 * 1.5) = 5
+  // Resume with +50% additive budget -> maxInvocations becomes 3 + ceil(3 * 0.5) = 5
   const ov = bg.resumeConversation('c2', true, t0 + 4000);
   assert.equal(ov.maxInvocations, 5);
   assert.equal(bg.onInvocationStart('c2', t0 + 5000).action, 'NONE');
+
+  // Steady-state sliding window: 1 call every 30s in 300s window keeps window count=10,
+  // yet ONLY calls 10 and 20 fire FORCE_ASK (no spam on 11..19).
+  const bgSlide = new BehaviorGuard(cfg);
+  for (let i = 1; i <= 25; i += 1) {
+    const res = bgSlide.onToolUse('c-slide', 'manage_task', { action: 'list' }, t0 + i * 30_000);
+    assert.equal(res.action, (i === 10 || i === 20) ? BEHAVIOR_FORCE_ASK : BEHAVIOR_NONE);
+  }
+
+  // Zero-value limits disable checks instead of pausing immediately; ratio=0 adds 0.
+  const bgZero = new BehaviorGuard({
+    ...defBg,
+    enabled: true,
+    noProgressPauseMin: 0,
+    budgetMaxActiveMin: 0,
+    budgetMaxInvocations: 0,
+    budgetMaxTotalTokens: 0,
+    budgetMaxUncachedTokens: 0,
+    budgetExtendRatio: 0,
+  });
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal(bgZero.onInvocationStart('c-zero', t0 + i * 1000).action, BEHAVIOR_NONE);
+    assert.equal(bgZero.onTokens('c-zero', 100_000_000, 10_000_000, t0 + i * 1000).action, BEHAVIOR_NONE);
+  }
 });
 
 test('ag-hook fails open when daemon offline, enforces offline TRIPPED latch, and honors live IPC force_ask', async () => {
@@ -199,18 +224,24 @@ test('active-only probe & sleep/wake grace period prevent lid-close VPN false tr
     assert.equal(graceRes.skipped, 'wake_grace');
     assert.equal(probeCalls, 2);
 
-    // 3. PostInvocation returns to idle -> skips probe again
+    // 3. PostInvocation stays active between steps; Stop returns to idle and skips probe
     coord.handleHookEvent({ hookEventName: 'PostInvocation', conversationId: 'c1' });
-    const postRes = await coord.runProbeTick(t0 + 100_000);
-    assert.equal(postRes.skipped, 'idle');
-    assert.equal(probeCalls, 2);
-
-    // 4. Genuine sustained outage after grace while active still trips at 3rd fail
-    coord.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: 'c2' });
-    await coord.runProbeTick(t0 + 200_000);
-    await coord.runProbeTick(t0 + 215_000);
+    const midRes = await coord.runProbeTick(t0 + 130_000);
+    assert.equal(midRes.reachable, false);
+    assert.equal(probeCalls, 3);
     assert.equal(coord.breaker.state, STATE_DEGRADED);
-    await coord.runProbeTick(t0 + 230_000);
+
+    coord.handleHookEvent({ hookEventName: 'Stop', conversationId: 'c1' });
+    const stopRes = await coord.runProbeTick(t0 + 140_000);
+    assert.equal(stopRes.skipped, 'idle');
+    assert.equal(probeCalls, 3);
+
+    // 4. Genuine sustained outage after grace & window expiry while active still trips at 3rd fail
+    coord.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: 'c2' });
+    await coord.runProbeTick(t0 + 450_000);
+    await coord.runProbeTick(t0 + 465_000);
+    assert.equal(coord.breaker.state, STATE_DEGRADED);
+    await coord.runProbeTick(t0 + 480_000);
     assert.equal(coord.breaker.state, STATE_TRIPPED);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -223,12 +254,17 @@ test('Domain C runtime toggle persists config and auto-releases paused conversat
     const cfg = defaultConfig();
     cfg.geminiRoot = dir;
     cfg.behaviorGuard.enabled = true;
-    cfg.behaviorGuard.budgetMaxInvocations = 1;
+    cfg.behaviorGuard.budgetMaxInvocations = 2;
     const coord = new WatchdogCoordinator(paths, cfg);
 
     // Trigger a pause on c1
     assert.equal(coord.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: 'c1' }).decision, 'allow');
-    assert.equal(coord.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: 'c1' }).decision, 'terminate');
+    const p1 = coord.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: 'c1' });
+    assert.equal(p1.decision, 'terminate');
+    assert.equal(p1.suppressInject, false);
+    const p2 = coord.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: 'c1' });
+    assert.equal(p2.decision, 'terminate');
+    assert.equal(p2.suppressInject, true);
     assert.equal(coord.handleIpc({ op: 'status' }).status.pausedCount, 1);
 
     // Turn Domain C off via IPC -> releases c1 and persists config
@@ -251,4 +287,114 @@ test('Domain C runtime toggle persists config and auto-releases paused conversat
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('classifier edge cases: EOF case sensitivity, null JSON, BOM, PLANNER_RESPONSE priority', () => {
+  assert.equal(classifyLine('c1', 'null'), null);
+  assert.equal(classifyLine('c1', '[1,2,3]'), null);
+  assert.equal(
+    classifyLine('c1', '\uFEFF' + JSON.stringify({ source: 'SYSTEM', type: 'ERROR_MESSAGE', error: 'typeof value failed; whereof unknown' })).kind,
+    'OTHER'
+  );
+  assert.equal(
+    classifyLine('c1', JSON.stringify({ source: 'SYSTEM', type: 'ERROR_MESSAGE', error: 'unexpected EOF reading response' })).kind,
+    KIND_NETWORK_FAULT
+  );
+  assert.equal(
+    classifyLine('c1', JSON.stringify({
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'Malformed function call fixed',
+      created_at: 'not-a-date',
+    })).kind,
+    KIND_SUCCESS_TURN
+  );
+});
+
+test('breaker restoreState DEGRADED heals and convMaxAttempt resets on fresh attempt 1', () => {
+  const cfg = defaultConfig().networkBreaker;
+  const b = new NetworkBreaker(cfg);
+  const t0 = 1_700_000_000_000;
+
+  b.restoreState({
+    version: 1,
+    globalState: STATE_DEGRADED,
+    degradedSince: new Date(t0).toISOString(),
+    recentFaults: [],
+  });
+  b.recordSuccess('c1', t0 + 10_000);
+  const heal = b.tick(t0 + 130_000);
+  assert.equal(heal.to, STATE_NORMAL);
+
+  // Attempt 1 -> Attempt 2 should escalate even after an older attempt 3 on same conv outside coalesce
+  const b2 = new NetworkBreaker(cfg);
+  b2.recordFault({ source: 'transcript', kind: 'NETWORK_FAULT', convId: 'c1', attemptNum: 3, message: 'err3', atMs: t0 });
+  b2.recordFault({ source: 'transcript', kind: 'NETWORK_FAULT', convId: 'c1', attemptNum: 1, message: 'err1', atMs: t0 + 30_000 });
+  const trip = b2.recordFault({ source: 'transcript', kind: 'NETWORK_FAULT', convId: 'c1', attemptNum: 2, message: 'err2', atMs: t0 + 32_000 });
+  assert.equal(trip.to, STATE_TRIPPED);
+});
+
+test('tailer handles multi-byte UTF-8 incomplete lines cleanly until newline completes', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-wd-tail-'));
+  try {
+    const tPath = path.join(dir, 'transcript.jsonl');
+    const lineObj = { source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '中文测试边界完整' };
+    const fullBuf = Buffer.from(JSON.stringify(lineObj) + '\n', 'utf8');
+    // Split right inside a 3-byte Chinese UTF-8 character
+    const splitAt = fullBuf.indexOf(0xe4) + 1;
+    fs.writeFileSync(tPath, fullBuf.subarray(0, splitAt));
+
+    const events = [];
+    const tailer = new TranscriptTailer(dir, (ev) => events.push(ev));
+    tailer.registerFile('conv-utf8', tPath, false);
+    tailer.poll();
+    assert.equal(events.length, 0);
+
+    fs.appendFileSync(tPath, fullBuf.subarray(splitAt));
+    tailer.poll();
+    assert.equal(events.length, 1);
+    assert.equal(events[0].kind, KIND_SUCCESS_TURN);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ag-hook suppresses repeated chat injections via live daemon while keeping offline fail-closed latch', async () => {
+  const { dir, paths } = makeTmpEnv();
+  try {
+    const cfg = defaultConfig();
+    cfg.geminiRoot = dir;
+    const coord = new WatchdogCoordinator(paths, cfg);
+    const server = await startIpcServer(paths.socketPath, (msg) => coord.handleIpc(msg));
+    try {
+      await callIpc(paths.socketPath, { op: 'trip', reason: '防刷屏测试' });
+      const first = JSON.parse(await processHookStdin(
+        JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'conv-spam' }),
+        { statePath: paths.statePath, socketPath: paths.socketPath, timeoutMs: 500 }
+      ));
+      assert.equal(first.terminationBehavior, 'terminate');
+      assert.ok(Array.isArray(first.injectSteps) && first.injectSteps.length === 1);
+
+      const second = JSON.parse(await processHookStdin(
+        JSON.stringify({ hookEventName: 'PreInvocation', conversationId: 'conv-spam' }),
+        { statePath: paths.statePath, socketPath: paths.socketPath, timeoutMs: 500 }
+      ));
+      assert.deepEqual(second, { terminationBehavior: 'terminate' });
+    } finally {
+      server.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('parseProxyUrl supports scheme-less, basic auth, and socks5 URLs safely', () => {
+  assert.deepEqual(parseProxyUrl('127.0.0.1:7890'), {
+    host: '127.0.0.1', port: 7890, type: 'http', username: '', password: '',
+  });
+  assert.deepEqual(parseProxyUrl('socks5h://alice:s3cr3t@127.0.0.1:1080'), {
+    host: '127.0.0.1', port: 1080, type: 'socks5', username: 'alice', password: 's3cr3t',
+  });
+  assert.equal(parseProxyUrl(''), null);
 });

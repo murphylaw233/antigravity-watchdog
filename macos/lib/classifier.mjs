@@ -9,7 +9,8 @@ export const KIND_OTHER = 'OTHER';
 const MALFORMED_CALL_RE = /Malformed function call|improperly formatted function call/i;
 const FATAL_AUTH_RE = /UNAUTHENTICATED|code 401|PERMISSION_DENIED|code 403|invalid_grant|token expired|login required/i;
 const FATAL_QUOTA_RE = /RESOURCE_EXHAUSTED|code 429|quota|rate limit exceeded|usage limit/i;
-const NETWORK_FAULT_RE = /API error \(attempt (\d+)\)|UNAVAILABLE|code 50[234]|DEADLINE_EXCEEDED|The stream was interrupted|connection reset|TLS handshake|i\/o timeout|dial tcp|broken pipe|EOF/i;
+const NETWORK_FAULT_RE = /API error \(attempt (\d+)\)|UNAVAILABLE|code 50[234]|DEADLINE_EXCEEDED|The stream was interrupted|connection reset|TLS handshake|i\/o timeout|dial tcp|broken pipe/i;
+const NETWORK_EOF_RE = /\bEOF\b/;
 const ATTEMPT_NUM_RE = /API error \(attempt (\d+)\)/i;
 
 export function classifyLine(convId, rawLine) {
@@ -22,6 +23,7 @@ export function classifyLine(convId, rawLine) {
   } catch {
     return null;
   }
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return null;
 
   const errorStr = typeof rec.error === 'string' ? rec.error : '';
   const contentStr = typeof rec.content === 'string' ? rec.content : '';
@@ -33,12 +35,13 @@ export function classifyLine(convId, rawLine) {
   const inputTokens = Number(rec.input_tokens || 0) || 0;
   const outputTokens = Number(rec.output_tokens || 0) || 0;
   const cacheReadTokens = Number(rec.cache_read_tokens || 0) || 0;
+  const parsedTs = rec.created_at ? Date.parse(rec.created_at) : NaN;
 
   const ev = {
     kind: KIND_OTHER,
     conversationId: convId,
     stepIndex: Number(rec.step_index || 0) || 0,
-    createdAt: rec.created_at ? new Date(rec.created_at) : new Date(),
+    createdAt: Number.isFinite(parsedTs) ? new Date(parsedTs) : new Date(),
     model: rec.model || '',
     inputTokens,
     outputTokens,
@@ -67,7 +70,7 @@ export function classifyLine(convId, rawLine) {
       ev.kind = KIND_FATAL_AUTH;
     } else if (FATAL_QUOTA_RE.test(errorStr)) {
       ev.kind = KIND_FATAL_QUOTA;
-    } else if (NETWORK_FAULT_RE.test(errorStr)) {
+    } else if (NETWORK_FAULT_RE.test(errorStr) || NETWORK_EOF_RE.test(errorStr)) {
       ev.kind = KIND_NETWORK_FAULT;
       const m = errorStr.match(ATTEMPT_NUM_RE);
       if (m) ev.attemptNum = parseInt(m[1], 10) || 0;

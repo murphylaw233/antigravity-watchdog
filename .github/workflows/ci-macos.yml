@@ -11,6 +11,9 @@ on:
       - 'macos/**'
       - '.github/workflows/ci-macos.yml'
 
+permissions:
+  contents: read
+
 jobs:
   verify-macos:
     runs-on: macos-latest
@@ -31,7 +34,7 @@ jobs:
 
       - name: Lint shell scripts and plists
         run: |
-          bash -n scripts/build-tray.sh scripts/install.sh scripts/uninstall.sh
+          bash -n scripts/*.sh
           plutil -lint tray/AntigravityWatchdogTray.app/Contents/Info.plist
 
       - name: Build native Swift menu bar tray

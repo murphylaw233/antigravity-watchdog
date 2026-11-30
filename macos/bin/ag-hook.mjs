@@ -1,10 +1,14 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { getPaths } from '../lib/config.mjs';
 import { callIpc } from '../lib/ipc.mjs';
 import { loadState, STATE_TRIPPED } from '../lib/state.mjs';
 
 const ALLOW_TOOL = JSON.stringify({ decision: 'allow' });
 const EMPTY_JSON = '{}';
+const TERMINATE_SILENT = JSON.stringify({ terminationBehavior: 'terminate' });
 
 function failOpen(eventName) {
   return eventName === 'PreToolUse' ? ALLOW_TOOL : EMPTY_JSON;
@@ -19,6 +23,17 @@ function makeTerminate(userMessage) {
 
 function makeToolDecision(decision, reason) {
   return JSON.stringify({ decision, reason });
+}
+
+async function queryDaemonShort(sockPath, payload, timeoutMs) {
+  if (!sockPath) return null;
+  const shortMs = Math.min(Math.max(50, timeoutMs || 150), 150);
+  try {
+    const reply = await callIpc(sockPath, { op: 'hook_event', hook: payload }, shortMs);
+    return reply && reply.ok ? reply : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function processHookStdin(rawStdin, { statePath, socketPath, timeoutMs = 1500 } = {}) {
@@ -43,6 +58,10 @@ export async function processHookStdin(rawStdin, { statePath, socketPath, timeou
   // 1. Highest priority: offline global TRIPPED latch (works even if daemon stopped)
   if (st.globalState === STATE_TRIPPED) {
     if (eventName === 'PreInvocation' || eventName === 'PostInvocation') {
+      if (sockPath && convId) {
+        const reply = await queryDaemonShort(sockPath, payload, timeoutMs);
+        if (reply?.suppressInject) return TERMINATE_SILENT;
+      }
       const msg = `[Watchdog 已熔断 | ID:${st.tripId}] 原因：${st.tripReason}。为避免额度损失已中止所有任务；确认恢复正常后请通过顶部菜单栏托盘图标或运行 ag-watchdog.mjs unlock 手动解锁。`;
       return makeTerminate(msg);
     }
@@ -59,6 +78,13 @@ export async function processHookStdin(rawStdin, { statePath, socketPath, timeou
   if (convId && st.pausedConversations && st.pausedConversations[convId]) {
     const paused = st.pausedConversations[convId];
     if (eventName === 'PreInvocation' || eventName === 'PostInvocation') {
+      if (sockPath) {
+        const reply = await queryDaemonShort(sockPath, payload, timeoutMs);
+        if (reply) {
+          if (reply.decision === 'allow') return EMPTY_JSON;
+          if (reply.suppressInject) return TERMINATE_SILENT;
+        }
+      }
       const msg = `[Watchdog 单任务保护暂停] 原因：${paused.reason}。该会话已暂停，请通过顶部菜单栏托盘图标或运行 ag-watchdog.mjs resume --all 解除暂停并追加 +50% 预算。`;
       return makeTerminate(msg);
     }
@@ -85,6 +111,7 @@ export async function processHookStdin(rawStdin, { statePath, socketPath, timeou
 
   if (eventName === 'PreInvocation' || eventName === 'PostInvocation') {
     if (reply.decision === 'terminate') {
+      if (reply.suppressInject) return TERMINATE_SILENT;
       const msg = reply.userMessage ||
         (reply.tripId
           ? `[Watchdog 已熔断 | ID:${reply.tripId}] 原因：${reply.reason}。为避免额度损失已中止所有任务；确认恢复正常后请手动解锁。`
@@ -107,8 +134,16 @@ export async function processHookStdin(rawStdin, { statePath, socketPath, timeou
   return EMPTY_JSON;
 }
 
-const isMain = import.meta.url === `file://${process.argv[1]}`;
-if (isMain) {
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+  } catch {
+    return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  }
+}
+
+if (isExecutedDirectly()) {
   let stdin = '';
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', (chunk) => { stdin += chunk; });

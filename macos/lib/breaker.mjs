@@ -48,6 +48,10 @@ export class NetworkBreaker {
     } else if (st.globalState === STATE_DEGRADED) {
       this.state = STATE_DEGRADED;
       this.recentFaults = [...(st.recentFaults || [])];
+      const degTs = st.degradedSince ? Date.parse(st.degradedSince) : NaN;
+      if (Number.isFinite(degTs)) {
+        this.degradedSince = degTs;
+      }
       for (const rec of this.recentFaults) {
         const ts = Date.parse(rec.at);
         if (!Number.isNaN(ts)) {
@@ -60,6 +64,10 @@ export class NetworkBreaker {
           }
         }
       }
+      const nowMs = Date.now();
+      this.prune(nowMs);
+      if (!this.degradedSince) this.degradedSince = nowMs;
+      if (!this.lastFaultAt) this.lastFaultAt = this.degradedSince;
     } else {
       this.state = STATE_NORMAL;
     }
@@ -133,6 +141,7 @@ export class NetworkBreaker {
     // Domain B: zero-tolerance fatal auth / quota errors trip immediately
     if (kind === 'FATAL_AUTH' || kind === 'FATAL_QUOTA') {
       this.recentFaults.push(rec);
+      if (this.recentFaults.length > 50) this.recentFaults.shift();
       const cat = kind === 'FATAL_AUTH' ? CATEGORY_FATAL_AUTH : CATEGORY_FATAL_QUOTA;
       const reason = kind === 'FATAL_AUTH'
         ? `检测到认证失效 (401/403): ${rec.message}`
@@ -143,24 +152,27 @@ export class NetworkBreaker {
     // Domain A: network fault with sliding-window coalescing & attempt escalation
     this.prune(atMs);
     const coalesceMs = this.cfg.faultCoalesceSec * 1000;
+    const withinCoalesce = this.lastAcceptedAt > 0 && Math.abs(atMs - this.lastAcceptedAt) < coalesceMs;
+    if (convId && attemptNum === 1 && !withinCoalesce) {
+      this.convMaxAttempt.delete(convId);
+    }
     const prevAttempt = convId ? (this.convMaxAttempt.get(convId) || 0) : 0;
     const isAttemptEscalation = convId && attemptNum > prevAttempt && prevAttempt > 0;
     const isSustainedProbe = source === 'probe_sustained';
 
-    if (
-      !isAttemptEscalation &&
-      !isSustainedProbe &&
-      this.lastAcceptedAt > 0 &&
-      atMs - this.lastAcceptedAt < coalesceMs
-    ) {
+    if (!isAttemptEscalation && !isSustainedProbe && withinCoalesce) {
       return { from: this.state, to: this.state, changed: false, coalesced: true };
     }
 
     if (convId && attemptNum > prevAttempt) {
       this.convMaxAttempt.set(convId, attemptNum);
     }
-    this.lastAcceptedAt = atMs;
-    this.lastFaultAt = atMs;
+    if (atMs >= this.lastAcceptedAt) {
+      this.lastAcceptedAt = atMs;
+    }
+    if (atMs >= this.lastFaultAt) {
+      this.lastFaultAt = atMs;
+    }
     this.hasSuccessInDegraded = false;
     this.shortFaults.push({ at: atMs, rec });
     this.consecFaults.push({ at: atMs, rec });

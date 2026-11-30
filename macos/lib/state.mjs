@@ -37,8 +37,13 @@ export function loadState(statePath) {
   }
 }
 
+function ensurePrivateDir(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(dirPath, 0o700); } catch { /* ignore */ }
+}
+
 export function saveStateAtomic(statePath, state) {
-  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  ensurePrivateDir(path.dirname(statePath));
   const payload = { ...state, updatedAt: new Date().toISOString() };
   const tmpPath = `${statePath}.tmp.${process.pid}.${Date.now()}`;
   fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
@@ -47,7 +52,7 @@ export function saveStateAtomic(statePath, state) {
 }
 
 export function writeIncidentSnapshot(incidentsDir, incident) {
-  fs.mkdirSync(incidentsDir, { recursive: true });
+  ensurePrivateDir(incidentsDir);
   const safeId = (incident.tripId || `incident-${Date.now()}`).replace(/[^a-zA-Z0-9._-]/g, '_');
   const filePath = path.join(incidentsDir, `${safeId}.json`);
   const tmpPath = `${filePath}.tmp.${process.pid}`;

@@ -28,6 +28,8 @@ for arg in "$@"; do
 done
 
 UID_NUM="$(id -u)"
+launchctl bootout "gui/${UID_NUM}/com.antigravity.watchdog.mac.tray" 2>/dev/null || true
+launchctl bootout "gui/${UID_NUM}/com.antigravity.watchdog.mac" 2>/dev/null || true
 for plist in "${TRAY_PLIST}" "${DAEMON_PLIST}"; do
   if [[ -f "${plist}" ]]; then
     launchctl bootout "gui/${UID_NUM}" "${plist}" 2>/dev/null || true
@@ -36,12 +38,23 @@ for plist in "${TRAY_PLIST}" "${DAEMON_PLIST}"; do
   fi
 done
 
-if [[ "${KEEP_PLUGIN}" -eq 0 && -d "${TARGET_DIR}" ]]; then
+if [[ "${KEEP_PLUGIN}" -eq 0 && ( -d "${TARGET_DIR}" || -L "${TARGET_DIR}" ) ]]; then
   rm -rf "${TARGET_DIR}"
   echo "Removed plugin directory: ${TARGET_DIR}"
 fi
 
 if [[ "${REMOVE_DATA}" -eq 1 && -d "${DATA_DIR}" ]]; then
+  CLEAN_DATA="${DATA_DIR%/}"
+  HOME_CLEAN="${HOME%/}"
+  if [[ -z "${CLEAN_DATA}" || "${CLEAN_DATA}" == "/" || "${CLEAN_DATA}" == "." || "${CLEAN_DATA}" == ".." || "${CLEAN_DATA}" == "${HOME_CLEAN}" ]]; then
+    echo "Error: Refusing to delete unsafe WATCHDOG_DATA_DIR: ${DATA_DIR}" >&2
+    exit 1
+  fi
+  RESOLVED_DATA="$(cd "${DATA_DIR}" 2>/dev/null && pwd -P || true)"
+  if [[ -z "${RESOLVED_DATA}" || "${RESOLVED_DATA}" == "/" || "${RESOLVED_DATA}" == "${HOME_CLEAN}" ]]; then
+    echo "Error: Refusing to delete unsafe resolved data dir: ${RESOLVED_DATA:-$DATA_DIR}" >&2
+    exit 1
+  fi
   rm -rf "${DATA_DIR}"
   echo "Removed data directory: ${DATA_DIR}"
 else

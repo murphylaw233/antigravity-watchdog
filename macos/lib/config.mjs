@@ -61,10 +61,13 @@ export function defaultConfig() {
   };
 }
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function deepMerge(base, override) {
   if (!override || typeof override !== 'object') return base;
   const out = { ...base };
   for (const [k, v] of Object.entries(override)) {
+    if (FORBIDDEN_KEYS.has(k)) continue;
     if (v && typeof v === 'object' && !Array.isArray(v) && base[k] && typeof base[k] === 'object' && !Array.isArray(base[k])) {
       out[k] = deepMerge(base[k], v);
     } else {
@@ -74,8 +77,13 @@ function deepMerge(base, override) {
   return out;
 }
 
+function ensurePrivateDir(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(dirPath, 0o700); } catch { /* ignore */ }
+}
+
 export function saveConfigAtomic(configPath, cfg) {
-  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  ensurePrivateDir(path.dirname(configPath));
   const tmp = `${configPath}.tmp.${process.pid}.${Date.now()}`;
   fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
   fs.renameSync(tmp, configPath);
@@ -85,8 +93,7 @@ export function loadConfig(configPath) {
   const def = defaultConfig();
   try {
     if (!fs.existsSync(configPath)) {
-      fs.mkdirSync(path.dirname(configPath), { recursive: true });
-      fs.writeFileSync(configPath, JSON.stringify(def, null, 2) + '\n', { mode: 0o600 });
+      saveConfigAtomic(configPath, def);
       return def;
     }
     const raw = JSON.parse(fs.readFileSync(configPath, 'utf8'));

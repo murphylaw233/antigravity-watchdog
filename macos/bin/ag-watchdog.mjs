@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { getPaths, loadConfig, saveConfigAtomic } from '../lib/config.mjs';
 import { loadState, saveStateAtomic, writeIncidentSnapshot, STATE_NORMAL, STATE_DEGRADED, STATE_TRIPPED } from '../lib/state.mjs';
 import { NetworkBreaker, CATEGORY_MANUAL_EMERGENCY } from '../lib/breaker.mjs';
@@ -17,6 +19,8 @@ export class WatchdogCoordinator {
     this.breaker = new NetworkBreaker(cfg.networkBreaker);
     this.behavior = new BehaviorGuard(cfg.behaviorGuard);
     this.activeConvs = new Set();
+    this.notifiedTrip = new Map();
+    this.notifiedPause = new Map();
     this.consecutiveProbeFails = 0;
     this.lastProbe = null;
     this.probePausedUntilMs = 0;
@@ -27,6 +31,28 @@ export class WatchdogCoordinator {
     this.behavior.loadPersisted(initial.pausedConversations, initial.conversationOverrides);
 
     this.tailer = new TranscriptTailer(cfg.geminiRoot, (ev) => this.handleTranscriptEvent(ev));
+    this.tailer.discoverActiveFiles(true);
+
+    if (!this.cfg.behaviorGuard.enabled && Object.keys(initial.pausedConversations || {}).length > 0) {
+      this.behavior.setEnabled(false);
+      this.persistState();
+    }
+  }
+
+  shouldSuppressTripInject(convId, tripId) {
+    if (!convId) return false;
+    const key = tripId || 'tripped';
+    if (this.notifiedTrip.get(convId) === key) return true;
+    this.notifiedTrip.set(convId, key);
+    return false;
+  }
+
+  shouldSuppressPauseInject(convId, pausedAt) {
+    if (!convId) return false;
+    const key = pausedAt || 'paused';
+    if (this.notifiedPause.get(convId) === key) return true;
+    this.notifiedPause.set(convId, key);
+    return false;
   }
 
   persistState() {
@@ -60,8 +86,11 @@ export class WatchdogCoordinator {
 
   handleTranscriptEvent(ev) {
     if (!ev) return;
+    const atMs = ev.createdAt instanceof Date && Number.isFinite(ev.createdAt.getTime())
+      ? ev.createdAt.getTime()
+      : Date.now();
     if (ev.totalTokens > 0 || ev.uncachedTokens > 0) {
-      const dec = this.behavior.onTokens(ev.conversationId, ev.totalTokens, ev.uncachedTokens);
+      const dec = this.behavior.onTokens(ev.conversationId, ev.totalTokens, ev.uncachedTokens, atMs);
       if (dec.action === BEHAVIOR_PAUSE) {
         this.persistState();
         notifyMac('Antigravity Watchdog 单会话暂停', dec.reason, 'Submarine');
@@ -69,7 +98,7 @@ export class WatchdogCoordinator {
     }
 
     if (ev.kind === KIND_SUCCESS_TURN) {
-      const tr = this.breaker.recordSuccess(ev.conversationId);
+      const tr = this.breaker.recordSuccess(ev.conversationId, atMs);
       if (tr.changed) {
         this.persistState();
         notifyMac('Antigravity Watchdog 已恢复正常', tr.reason);
@@ -84,6 +113,7 @@ export class WatchdogCoordinator {
         convId: ev.conversationId,
         attemptNum: ev.attemptNum,
         message: ev.errorText,
+        atMs,
       });
       if (tr.changed) {
         this.persistState();
@@ -104,33 +134,61 @@ export class WatchdogCoordinator {
       this.tailer.registerFile(convId, hook.transcriptPath, true);
     }
 
+    if (eventName === 'Stop') {
+      if (convId) {
+        this.behavior.onStop(convId);
+        if (hook?.fullyIdle !== false) this.activeConvs.delete(convId);
+      }
+      return { ok: true, decision: 'allow' };
+    }
+
     if (this.breaker.state === STATE_TRIPPED) {
       const snap = this.breaker.snapshot();
+      const suppressInject = (eventName === 'PreInvocation' || eventName === 'PostInvocation')
+        ? this.shouldSuppressTripInject(convId, snap.tripId)
+        : false;
       return {
         ok: true,
         decision: eventName === 'PreToolUse' ? 'deny' : 'terminate',
+        suppressInject,
         tripId: snap.tripId,
         reason: snap.tripReason,
       };
     }
 
     if (eventName === 'PreInvocation') {
-      if (convId) this.activeConvs.add(convId);
       const dec = this.behavior.onInvocationStart(convId);
       if (dec.action === BEHAVIOR_PAUSE) {
+        this.activeConvs.delete(convId);
         this.persistState();
-        notifyMac('Antigravity Watchdog 单会话暂停', dec.reason, 'Submarine');
+        const suppressInject = this.shouldSuppressPauseInject(convId, dec.pausedAt);
+        if (!suppressInject) {
+          notifyMac('Antigravity Watchdog 单会话暂停', dec.reason, 'Submarine');
+        }
         return {
           ok: true,
           decision: 'terminate',
+          suppressInject,
           userMessage: `[Watchdog 单任务保护暂停] 原因：${dec.reason}。请确认后通过顶部菜单栏托盘图标或运行 ag-watchdog.mjs resume --all 解除或追加 +50% 预算。`,
         };
       }
+      if (convId) this.activeConvs.add(convId);
       return { ok: true, decision: 'allow' };
     }
 
     if (eventName === 'PostInvocation') {
-      if (convId) this.activeConvs.delete(convId);
+      if (convId && this.cfg.behaviorGuard.enabled) {
+        const c = this.behavior.convs.get(convId);
+        if (c && c.paused) {
+          const suppressInject = this.shouldSuppressPauseInject(convId, c.pausedAt);
+          return {
+            ok: true,
+            decision: 'terminate',
+            suppressInject,
+            userMessage: `[Watchdog 单任务保护暂停] 原因：${c.pauseReason}。请确认后通过顶部菜单栏托盘图标或运行 ag-watchdog.mjs resume --all 解除或追加 +50% 预算。`,
+          };
+        }
+      }
       return { ok: true, decision: 'allow' };
     }
 
@@ -148,14 +206,6 @@ export class WatchdogCoordinator {
       }
       if (dec.action === BEHAVIOR_WARN) {
         notifyMac('Antigravity Watchdog 重复调用预警', dec.reason);
-      }
-      return { ok: true, decision: 'allow' };
-    }
-
-    if (eventName === 'Stop') {
-      if (convId) {
-        this.behavior.onStop(convId);
-        if (hook?.fullyIdle !== false) this.activeConvs.delete(convId);
       }
       return { ok: true, decision: 'allow' };
     }
@@ -181,6 +231,13 @@ export class WatchdogCoordinator {
       return { skipped: 'wake_grace', remainingMs: this.probePausedUntilMs - nowMs };
     }
     const res = await this.probeRunner(this.cfg.probe.endpoints, this.cfg.probe.timeoutSec);
+    if (this.breaker.state === STATE_TRIPPED) {
+      return { skipped: 'disabled_or_tripped' };
+    }
+    if (Date.now() < this.probePausedUntilMs) {
+      this.consecutiveProbeFails = 0;
+      return { skipped: 'wake_grace', remainingMs: Math.max(0, this.probePausedUntilMs - Date.now()) };
+    }
     this.lastProbe = res;
     if (res.reachable) {
       this.consecutiveProbeFails = 0;
@@ -227,6 +284,9 @@ export class WatchdogCoordinator {
       case 'set_behavior': {
         const enabled = Boolean(msg.enabled);
         const res = this.behavior.setEnabled(enabled);
+        if (!res.enabled) {
+          this.notifiedPause.clear();
+        }
         this.cfg.behaviorGuard.enabled = res.enabled;
         saveConfigAtomic(this.paths.configPath, this.cfg);
         this.persistState();
@@ -245,6 +305,7 @@ export class WatchdogCoordinator {
         for (const [convId, info] of Object.entries(this.behavior.summary())) {
           if (info.paused) {
             this.behavior.resumeConversation(convId, grantExtraBudget);
+            this.notifiedPause.delete(convId);
             resumed.push(convId);
           }
         }
@@ -260,6 +321,9 @@ export class WatchdogCoordinator {
       case 'unlock': {
         const tr = this.breaker.unlock();
         this.consecutiveProbeFails = 0;
+        this.activeConvs.clear();
+        this.notifiedTrip.clear();
+        this.notifiedPause.clear();
         this.persistState();
         notifyMac('Antigravity Watchdog 已手动解锁', '全局保护已恢复 NORMAL 状态');
         return { ok: true, transition: tr };
@@ -267,6 +331,7 @@ export class WatchdogCoordinator {
       case 'resume_conversation': {
         if (!msg.conversationId) return { ok: false, error: 'missing_conversationId' };
         const ov = this.behavior.resumeConversation(msg.conversationId, msg.grantExtraBudget !== false);
+        this.notifiedPause.delete(msg.conversationId);
         this.persistState();
         return { ok: true, override: ov };
       }
@@ -277,6 +342,14 @@ export class WatchdogCoordinator {
 }
 
 async function runDaemon(paths, cfg) {
+  try {
+    const existing = await callIpc(paths.socketPath, { op: 'status' }, 300);
+    if (existing?.ok) {
+      console.log(`Antigravity Watchdog 守护进程已在运行 (PID=${existing.status?.pid || 'unknown'})。`);
+      return;
+    }
+  } catch { /* no active daemon on socket */ }
+
   const coord = new WatchdogCoordinator(paths, cfg);
   coord.persistState();
   const server = await startIpcServer(paths.socketPath, (msg) => coord.handleIpc(msg));
@@ -284,19 +357,23 @@ async function runDaemon(paths, cfg) {
 
   const log = (line) => {
     const text = `[${new Date().toISOString()}] ${line}`;
-    console.log(text);
-    try { fs.appendFileSync(paths.logPath, text + '\n'); } catch { /* ignore */ }
+    if (process.stdout.isTTY) console.log(text);
+    try { fs.appendFileSync(paths.logPath, text + '\n', { mode: 0o600 }); } catch { /* ignore */ }
   };
 
   log(`Antigravity Watchdog (macOS) 已启动 | PID=${process.pid} | 状态=${coord.breaker.state} | Socket=${paths.socketPath}`);
 
   const tailTimer = setInterval(() => {
-    coord.tailer.poll();
-    const tr = coord.breaker.tick();
-    if (tr.changed) {
-      coord.persistState();
-      log(`状态迁移: ${tr.from} -> ${tr.to} (${tr.reason})`);
-      notifyMac('Antigravity Watchdog 状态恢复', tr.reason);
+    try {
+      coord.tailer.poll();
+      const tr = coord.breaker.tick();
+      if (tr.changed) {
+        coord.persistState();
+        log(`状态迁移: ${tr.from} -> ${tr.to} (${tr.reason})`);
+        notifyMac('Antigravity Watchdog 状态恢复', tr.reason);
+      }
+    } catch (err) {
+      log(`tailTimer 异常: ${err?.message || err}`);
     }
   }, 1500);
 
@@ -342,6 +419,11 @@ async function runDaemon(paths, cfg) {
   process.on('SIGTERM', shutdown);
 }
 
+function isDaemonOfflineErr(err) {
+  const code = err?.code || '';
+  return code === 'ENOENT' || code === 'ECONNREFUSED' || code === 'ENOTSOCK';
+}
+
 async function runCli() {
   const cmd = process.argv[2] || 'status';
   const paths = getPaths();
@@ -374,7 +456,8 @@ async function runCli() {
     try {
       const reply = await callIpc(paths.socketPath, { op: 'trip', reason }, 1500);
       console.log(JSON.stringify({ via: 'ipc', ...reply }, null, 2));
-    } catch {
+    } catch (err) {
+      if (!isDaemonOfflineErr(err)) throw err;
       // Offline direct latch: works even if daemon is not running!
       const st = loadState(paths.statePath);
       const b = new NetworkBreaker(cfg.networkBreaker);
@@ -395,7 +478,8 @@ async function runCli() {
     try {
       const reply = await callIpc(paths.socketPath, { op: 'unlock' }, 1500);
       console.log(JSON.stringify({ via: 'ipc', ...reply }, null, 2));
-    } catch {
+    } catch (err) {
+      if (!isDaemonOfflineErr(err)) throw err;
       const st = loadState(paths.statePath);
       const next = {
         ...st,
@@ -421,22 +505,41 @@ async function runCli() {
       process.exit(1);
     }
     const grantExtraBudget = !process.argv.includes('--no-extra');
-    const st = loadState(paths.statePath);
-    const targets = convId === '--all' ? Object.keys(st.pausedConversations || {}) : [convId];
-    for (const id of targets) {
+    if (convId === '--all') {
       try {
-        await callIpc(paths.socketPath, { op: 'resume_conversation', conversationId: id, grantExtraBudget }, 1500);
-      } catch {
+        const reply = await callIpc(paths.socketPath, { op: 'resume_all_conversations', grantExtraBudget }, 1500);
+        console.log(JSON.stringify({ via: 'ipc', ...reply }, null, 2));
+      } catch (err) {
+        if (!isDaemonOfflineErr(err)) throw err;
+        const st = loadState(paths.statePath);
+        const targets = Object.keys(st.pausedConversations || {});
         const bg = new BehaviorGuard(cfg.behaviorGuard);
         bg.loadPersisted(st.pausedConversations, st.conversationOverrides);
-        bg.resumeConversation(id, grantExtraBudget);
+        for (const id of targets) bg.resumeConversation(id, grantExtraBudget);
         const exp = bg.exportPersisted();
         st.pausedConversations = exp.pausedConversations;
         st.conversationOverrides = exp.conversationOverrides;
         saveStateAtomic(paths.statePath, st);
+        console.log(JSON.stringify({ via: 'offline_state_file', resumed: targets, grantExtraBudget }, null, 2));
       }
+      return;
     }
-    console.log(JSON.stringify({ resumed: targets, grantExtraBudget }, null, 2));
+
+    try {
+      const reply = await callIpc(paths.socketPath, { op: 'resume_conversation', conversationId: convId, grantExtraBudget }, 1500);
+      console.log(JSON.stringify({ via: 'ipc', resumed: [convId], grantExtraBudget, ...reply }, null, 2));
+    } catch (err) {
+      if (!isDaemonOfflineErr(err)) throw err;
+      const st = loadState(paths.statePath);
+      const bg = new BehaviorGuard(cfg.behaviorGuard);
+      bg.loadPersisted(st.pausedConversations, st.conversationOverrides);
+      bg.resumeConversation(convId, grantExtraBudget);
+      const exp = bg.exportPersisted();
+      st.pausedConversations = exp.pausedConversations;
+      st.conversationOverrides = exp.conversationOverrides;
+      saveStateAtomic(paths.statePath, st);
+      console.log(JSON.stringify({ via: 'offline_state_file', resumed: [convId], grantExtraBudget }, null, 2));
+    }
     return;
   }
 
@@ -460,7 +563,8 @@ async function runCli() {
     try {
       const reply = await callIpc(paths.socketPath, { op: 'set_behavior', enabled }, 1500);
       console.log(JSON.stringify({ via: 'ipc', ...reply }, null, 2));
-    } catch {
+    } catch (err) {
+      if (!isDaemonOfflineErr(err)) throw err;
       cfg.behaviorGuard.enabled = enabled;
       saveConfigAtomic(paths.configPath, cfg);
       const released = [];
@@ -479,8 +583,16 @@ async function runCli() {
   process.exit(1);
 }
 
-const isMain = import.meta.url === `file://${process.argv[1]}`;
-if (isMain) {
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+  } catch {
+    return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  }
+}
+
+if (isExecutedDirectly()) {
   runCli().catch((err) => {
     console.error(err);
     process.exit(1);
