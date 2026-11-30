@@ -1,0 +1,38 @@
+name: CI (macOS)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'macos/**'
+      - '.github/workflows/ci-macos.yml'
+  pull_request:
+    paths:
+      - 'macos/**'
+      - '.github/workflows/ci-macos.yml'
+
+jobs:
+  verify-macos:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: macos
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Lint shell scripts and plists
+        run: |
+          bash -n scripts/build-tray.sh scripts/install.sh scripts/uninstall.sh
+          plutil -lint tray/AntigravityWatchdogTray.app/Contents/Info.plist
+
+      - name: Build native Swift menu bar tray
+        run: ./scripts/build-tray.sh

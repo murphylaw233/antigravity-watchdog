@@ -1,7 +1,9 @@
-bin/
+/bin/
 dist/
 .gocache/
 .superpowers/
 vendor/
 *.exe
 *.tmp
+.DS_Store
+macos/tray/AntigravityWatchdogTray.app/Contents/MacOS/AntigravityWatchdogTray

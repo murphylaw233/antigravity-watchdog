@@ -1,0 +1,25 @@
+{
+  "name": "antigravity-watchdog-mac",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight macOS circuit breaker, native menu bar tray, and behavioral guardrail for Google Antigravity 2.0.",
+  "license": "MIT",
+  "author": "SheenHanzhe",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "os": [
+    "darwin"
+  ],
+  "bin": {
+    "ag-watchdog": "./bin/ag-watchdog.mjs",
+    "ag-hook": "./bin/ag-hook.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/watchdog.test.mjs",
+    "build:tray": "./scripts/build-tray.sh",
+    "install:mac": "./scripts/install.sh",
+    "uninstall:mac": "./scripts/uninstall.sh"
+  }
+}

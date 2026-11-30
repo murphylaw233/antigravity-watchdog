@@ -1,6 +1,8 @@
 # Antigravity Watchdog
 
-[English Documentation](README.en.md)
+[English Documentation](README.en.md) | [macOS 版本文档](macos/README.md)
+
+> macOS 用户请查看 [macos/README.md](macos/README.md)（纯 Node.js 标准库 + 原生 Swift 菜单栏托盘，一键脚本安装）。
 
 独立运行于 Windows 的 **Google Antigravity 2.0 桌面端** 监控与两级熔断保护系统（纯 Go 零外部运行时依赖）。
 

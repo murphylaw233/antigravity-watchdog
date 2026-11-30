@@ -1,0 +1,12 @@
+{
+  "name": "antigravity-watchdog-mac",
+  "displayName": "Antigravity Watchdog (macOS)",
+  "version": "1.0.0",
+  "author": "SheenHanzhe",
+  "description": "macOS circuit breaker, native menu bar tray, and Domain C behavioral guardrail for Antigravity 2.0: stops retry storms, 401/403/429 fatal errors, and agent loops via hooks + manual lock latch.",
+  "suggestedPrompts": [
+    "Check Antigravity Watchdog status",
+    "Show recent Watchdog incidents",
+    "Explain how to unlock or resume a paused Watchdog session"
+  ]
+}

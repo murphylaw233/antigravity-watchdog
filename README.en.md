@@ -1,6 +1,8 @@
 # Antigravity Watchdog
 
-[中文文档](README.md)
+[中文文档](README.md) | [macOS Edition](macos/README.en.md)
+
+> Looking for macOS? See [macos/README.en.md](macos/README.en.md) (pure Node.js + native Swift menu bar tray with one-command install).
 
 Standalone Windows monitoring and two-stage circuit-breaker protection for the **Google Antigravity 2.0 Desktop App**, written in pure Go (`CGO_ENABLED=0`) with zero external runtime dependencies.
 
