@@ -6,11 +6,14 @@ import { getPaths, loadConfig, saveConfigAtomic } from '../lib/config.mjs';
 import { loadState, saveStateAtomic, writeIncidentSnapshot, STATE_NORMAL, STATE_DEGRADED, STATE_TRIPPED } from '../lib/state.mjs';
 import { NetworkBreaker, CATEGORY_MANUAL_EMERGENCY } from '../lib/breaker.mjs';
 import { BehaviorGuard, BEHAVIOR_FORCE_ASK, BEHAVIOR_PAUSE, BEHAVIOR_WARN } from '../lib/behavior.mjs';
-import { KIND_FATAL_AUTH, KIND_FATAL_QUOTA, KIND_NETWORK_FAULT, KIND_SUCCESS_TURN } from '../lib/classifier.mjs';
+import { KIND_FATAL_AUTH, KIND_FATAL_QUOTA, KIND_NETWORK_FAULT, KIND_SERVER_CAPACITY, KIND_SUCCESS_TURN } from '../lib/classifier.mjs';
 import { TranscriptTailer } from '../lib/tailer.mjs';
 import { runConnectivityProbe } from '../lib/probe.mjs';
 import { startIpcServer, callIpc } from '../lib/ipc.mjs';
 import { notifyMac } from '../lib/notify.mjs';
+
+const DEFAULT_ACTIVE_LEASE_TTL_MS = 10 * 60 * 1000;
+const MAX_LOG_FILE_BYTES = 1024 * 1024;
 
 export class WatchdogCoordinator {
   constructor(paths, cfg, opts = {}) {
@@ -19,6 +22,8 @@ export class WatchdogCoordinator {
     this.breaker = new NetworkBreaker(cfg.networkBreaker);
     this.behavior = new BehaviorGuard(cfg.behaviorGuard);
     this.activeConvs = new Set();
+    this.activeConvLeases = new Map();
+    this.preUnlockConvs = new Set();
     this.notifiedTrip = new Map();
     this.notifiedPause = new Map();
     this.consecutiveProbeFails = 0;
@@ -37,6 +42,57 @@ export class WatchdogCoordinator {
       this.behavior.setEnabled(false);
       this.persistState();
     }
+  }
+
+  activeLeaseTtlMs() {
+    const sec = Number(this.cfg.probe?.activeLeaseTtlSec ?? 600);
+    return Math.max(30, Number.isFinite(sec) ? sec : 600) * 1000;
+  }
+
+  markActive(convId, nowMs = Date.now()) {
+    if (!convId) return;
+    this.activeConvs.add(convId);
+    this.activeConvLeases.set(convId, nowMs);
+    this.preUnlockConvs.delete(convId);
+  }
+
+  touchActive(convId, nowMs = Date.now()) {
+    if (!convId || !this.activeConvs.has(convId)) return;
+    this.activeConvLeases.set(convId, nowMs);
+  }
+
+  clearActive(convId) {
+    if (!convId) return;
+    this.activeConvs.delete(convId);
+    this.activeConvLeases.delete(convId);
+    this.preUnlockConvs.delete(convId);
+  }
+
+  reclaimExpiredActive(nowMs = Date.now()) {
+    if (this.activeConvs.size === 0) return [];
+    const ttlMs = this.activeLeaseTtlMs();
+    const reclaimed = [];
+    for (const convId of Array.from(this.activeConvs)) {
+      const lastAt = this.activeConvLeases.get(convId) || 0;
+      if (lastAt <= 0 || nowMs - lastAt >= ttlMs) {
+        this.activeConvs.delete(convId);
+        this.activeConvLeases.delete(convId);
+        this.behavior.onStop(convId, nowMs);
+        reclaimed.push(convId);
+      }
+    }
+    return reclaimed;
+  }
+
+  tickBehavior(nowMs = Date.now()) {
+    const pausedList = this.behavior.tick(nowMs);
+    if (pausedList.length === 0) return pausedList;
+    for (const { convId, decision } of pausedList) {
+      this.clearActive(convId);
+      notifyMac('Antigravity Watchdog 单会话暂停', decision.reason, 'Submarine');
+    }
+    this.persistState();
+    return pausedList;
   }
 
   shouldSuppressTripInject(convId, tripId) {
@@ -89,15 +145,25 @@ export class WatchdogCoordinator {
     const atMs = ev.createdAt instanceof Date && Number.isFinite(ev.createdAt.getTime())
       ? ev.createdAt.getTime()
       : Date.now();
+    if (ev.conversationId) {
+      this.touchActive(ev.conversationId, Date.now());
+    }
+
     if (ev.totalTokens > 0 || ev.uncachedTokens > 0) {
       const dec = this.behavior.onTokens(ev.conversationId, ev.totalTokens, ev.uncachedTokens, atMs);
       if (dec.action === BEHAVIOR_PAUSE) {
+        this.clearActive(ev.conversationId);
         this.persistState();
         notifyMac('Antigravity Watchdog 单会话暂停', dec.reason, 'Submarine');
       }
     }
 
+    if (ev.kind === KIND_SERVER_CAPACITY) {
+      return;
+    }
+
     if (ev.kind === KIND_SUCCESS_TURN) {
+      if (ev.conversationId) this.preUnlockConvs.delete(ev.conversationId);
       const tr = this.breaker.recordSuccess(ev.conversationId, atMs);
       if (tr.changed) {
         this.persistState();
@@ -107,6 +173,12 @@ export class WatchdogCoordinator {
     }
 
     if (ev.kind === KIND_FATAL_AUTH || ev.kind === KIND_FATAL_QUOTA || ev.kind === KIND_NETWORK_FAULT) {
+      if (ev.kind === KIND_NETWORK_FAULT && ev.conversationId && this.preUnlockConvs.has(ev.conversationId)) {
+        if (ev.attemptNum >= 2) {
+          return;
+        }
+        this.preUnlockConvs.delete(ev.conversationId);
+      }
       const tr = this.breaker.recordFault({
         source: 'transcript',
         kind: ev.kind,
@@ -126,7 +198,7 @@ export class WatchdogCoordinator {
     }
   }
 
-  handleHookEvent(hook) {
+  handleHookEvent(hook, nowMs = Date.now()) {
     const eventName = hook?.hookEventName || '';
     const convId = hook?.conversationId || '';
 
@@ -136,8 +208,8 @@ export class WatchdogCoordinator {
 
     if (eventName === 'Stop') {
       if (convId) {
-        this.behavior.onStop(convId);
-        if (hook?.fullyIdle !== false) this.activeConvs.delete(convId);
+        this.behavior.onStop(convId, nowMs);
+        this.clearActive(convId);
       }
       return { ok: true, decision: 'allow' };
     }
@@ -157,9 +229,9 @@ export class WatchdogCoordinator {
     }
 
     if (eventName === 'PreInvocation') {
-      const dec = this.behavior.onInvocationStart(convId);
+      const dec = this.behavior.onInvocationStart(convId, nowMs);
       if (dec.action === BEHAVIOR_PAUSE) {
-        this.activeConvs.delete(convId);
+        this.clearActive(convId);
         this.persistState();
         const suppressInject = this.shouldSuppressPauseInject(convId, dec.pausedAt);
         if (!suppressInject) {
@@ -172,11 +244,12 @@ export class WatchdogCoordinator {
           userMessage: `[Watchdog 单任务保护暂停] 原因：${dec.reason}。请确认后通过顶部菜单栏托盘图标或运行 ag-watchdog.mjs resume --all 解除或追加 +50% 预算。`,
         };
       }
-      if (convId) this.activeConvs.add(convId);
+      if (convId) this.markActive(convId, nowMs);
       return { ok: true, decision: 'allow' };
     }
 
     if (eventName === 'PostInvocation') {
+      if (convId) this.touchActive(convId, nowMs);
       if (convId && this.cfg.behaviorGuard.enabled) {
         const c = this.behavior.convs.get(convId);
         if (c && c.paused) {
@@ -193,9 +266,10 @@ export class WatchdogCoordinator {
     }
 
     if (eventName === 'PreToolUse') {
+      if (convId) this.touchActive(convId, nowMs);
       const toolName = hook?.toolCall?.name || '';
       const toolArgs = hook?.toolCall?.args || {};
-      const dec = this.behavior.onToolUse(convId, toolName, toolArgs);
+      const dec = this.behavior.onToolUse(convId, toolName, toolArgs, nowMs);
       if (dec.action === BEHAVIOR_PAUSE) {
         this.persistState();
         return { ok: true, decision: 'deny', reason: dec.reason };
@@ -221,6 +295,7 @@ export class WatchdogCoordinator {
   }
 
   async runProbeTick(nowMs = Date.now()) {
+    this.reclaimExpiredActive(nowMs);
     if (!this.cfg.probe.enabled || this.breaker.state === STATE_TRIPPED) return { skipped: 'disabled_or_tripped' };
     if (this.cfg.probe.onlyWhenActive && this.activeConvs.size === 0) {
       this.consecutiveProbeFails = 0;
@@ -319,9 +394,14 @@ export class WatchdogCoordinator {
         return { ok: true, transition: tr, incidentFile };
       }
       case 'unlock': {
+        for (const convId of this.activeConvs) this.preUnlockConvs.add(convId);
+        for (const f of this.breaker.recentFaults || []) {
+          if (f.convId) this.preUnlockConvs.add(f.convId);
+        }
         const tr = this.breaker.unlock();
         this.consecutiveProbeFails = 0;
         this.activeConvs.clear();
+        this.activeConvLeases.clear();
         this.notifiedTrip.clear();
         this.notifiedPause.clear();
         this.persistState();
@@ -358,15 +438,26 @@ async function runDaemon(paths, cfg) {
   const log = (line) => {
     const text = `[${new Date().toISOString()}] ${line}`;
     if (process.stdout.isTTY) console.log(text);
-    try { fs.appendFileSync(paths.logPath, text + '\n', { mode: 0o600 }); } catch { /* ignore */ }
+    try {
+      if (fs.existsSync(paths.logPath) && fs.statSync(paths.logPath).size >= MAX_LOG_FILE_BYTES) {
+        fs.renameSync(paths.logPath, `${paths.logPath}.1`);
+      }
+      fs.appendFileSync(paths.logPath, text + '\n', { mode: 0o600 });
+    } catch { /* ignore */ }
   };
 
   log(`Antigravity Watchdog (macOS) 已启动 | PID=${process.pid} | 状态=${coord.breaker.state} | Socket=${paths.socketPath}`);
 
   const tailTimer = setInterval(() => {
     try {
+      const now = Date.now();
       coord.tailer.poll();
-      const tr = coord.breaker.tick();
+      const reclaimed = coord.reclaimExpiredActive(now);
+      for (const convId of reclaimed) {
+        log(`已自动回收超时未结束的活跃会话租约: ${convId}`);
+      }
+      coord.tickBehavior(now);
+      const tr = coord.breaker.tick(now);
       if (tr.changed) {
         coord.persistState();
         log(`状态迁移: ${tr.from} -> ${tr.to} (${tr.reason})`);
@@ -386,7 +477,9 @@ async function runDaemon(paths, cfg) {
     if (now - lastHeartbeatAt > jumpThresholdMs) {
       const grace = coord.notifySystemWake(now);
       lastProbeAt = now;
-      log(`检测到系统休眠唤醒（时间跳变 ${Math.round((now - lastHeartbeatAt) / 1000)}s），已清零探针计数并暂停主动探针 ${grace.graceSec}s 等待网络/VPN恢复`);
+      if (coord.activeConvs.size > 0 || coord.breaker.state !== STATE_NORMAL) {
+        log(`检测到系统休眠唤醒（时间跳变 ${Math.round((now - lastHeartbeatAt) / 1000)}s），已清零探针计数并暂停主动探针 ${grace.graceSec}s 等待网络/VPN恢复`);
+      }
     }
     lastHeartbeatAt = now;
 

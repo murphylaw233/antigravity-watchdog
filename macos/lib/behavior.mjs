@@ -215,7 +215,7 @@ export class BehaviorGuard {
     if (PROGRESS_TOOLS.has(toolName)) {
       c.progressAnchorMs = this.liveActiveMs(c, nowMs);
       c.invocationsSinceProgress = 0;
-    } else if (toolName === 'run_command' && !c.seenCmds.has(fp)) {
+    } else if ((toolName === 'run_command' || toolName === 'mcp_agy-fast_fast_run_checks') && !c.seenCmds.has(fp)) {
       c.seenCmds.add(fp);
       c.progressAnchorMs = this.liveActiveMs(c, nowMs);
       c.invocationsSinceProgress = 0;
@@ -326,6 +326,21 @@ export class BehaviorGuard {
       };
     }
     return c.override;
+  }
+
+  tick(nowMs = Date.now()) {
+    const pausedDecisions = [];
+    for (const [convId, c] of this.convs.entries()) {
+      if (c.inFlight && c.inFlightSince && nowMs - c.inFlightSince >= DEFAULT_LEASE_TTL_MS) {
+        this.closeTurn(c, nowMs);
+      }
+      if (!this.cfg.enabled || c.paused || !c.inFlight) continue;
+      const dec = this.checkBudgets(c, nowMs);
+      if (dec.action === BEHAVIOR_PAUSE) {
+        pausedDecisions.push({ convId, decision: dec });
+      }
+    }
+    return pausedDecisions;
   }
 
   summary(nowMs = Date.now()) {

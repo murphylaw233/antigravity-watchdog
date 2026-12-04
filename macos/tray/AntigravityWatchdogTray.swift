@@ -230,10 +230,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupMenu()
         statusItem.menu = menu
         refreshNow()
+        startPolling()
 
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(self, selector: #selector(handleSleepNotice), name: NSWorkspace.willSleepNotification, object: nil)
+        wsCenter.addObserver(self, selector: #selector(handleSleepNotice), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        wsCenter.addObserver(self, selector: #selector(handleWakeNotice), name: NSWorkspace.didWakeNotification, object: nil)
+        wsCenter.addObserver(self, selector: #selector(handleWakeNotice), name: NSWorkspace.screensDidWakeNotification, object: nil)
+    }
+
+    private func startPolling() {
+        pollTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.refreshNow()
         }
+        timer.tolerance = 1.0
+        pollTimer = timer
+    }
+
+    @objc private func handleSleepNotice() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+
+    @objc private func handleWakeNotice() {
+        refreshNow()
+        startPolling()
     }
 
     private func setupMenu() {
@@ -495,6 +517,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func quitTray() {
         NSApp.terminate(nil)
     }
+}
+
+// Prevent duplicate menu bar icons if launched manually while already running
+let currentPid = ProcessInfo.processInfo.processIdentifier
+let others = NSRunningApplication.runningApplications(withBundleIdentifier: "com.antigravity.watchdog.mac.tray")
+    .filter { $0.processIdentifier != currentPid }
+if !others.isEmpty {
+    exit(0)
 }
 
 let app = NSApplication.shared

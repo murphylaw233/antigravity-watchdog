@@ -32,13 +32,16 @@ export class TranscriptTailer {
     }
     this.lastDiscoverAt = now;
 
-    // Prune deleted files from tracking map
+    // Prune deleted or stale (>24h idle) files from tracking map
     for (const filePath of this.files.keys()) {
       try {
-        if (!fs.existsSync(filePath)) {
+        const st = fs.statSync(filePath);
+        if (now - st.mtimeMs > 24 * 3600 * 1000) {
           this.files.delete(filePath);
         }
-      } catch { /* ignore */ }
+      } catch {
+        this.files.delete(filePath);
+      }
     }
 
     const startFromEnd = !this.bootInitialScanDone;

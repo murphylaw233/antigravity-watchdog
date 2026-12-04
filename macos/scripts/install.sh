@@ -170,6 +170,7 @@ if [[ "${NO_TRAY}" -eq 0 ]]; then
 </plist>
 EOF
   launchctl bootout "gui/${UID_NUM}" "${TRAY_PLIST}" 2>/dev/null || true
+  pkill -x AntigravityWatchdogTray 2>/dev/null || true
   launchctl bootstrap "gui/${UID_NUM}" "${TRAY_PLIST}"
 fi
 

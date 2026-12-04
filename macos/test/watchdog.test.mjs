@@ -8,7 +8,7 @@ process.env.WATCHDOG_NO_NOTIFY = '1';
 
 import { defaultConfig, getPaths } from '../lib/config.mjs';
 import { saveStateAtomic, loadState, STATE_NORMAL, STATE_DEGRADED, STATE_TRIPPED } from '../lib/state.mjs';
-import { classifyLine, KIND_IGNORE_SELF, KIND_FATAL_AUTH, KIND_FATAL_QUOTA, KIND_NETWORK_FAULT, KIND_NON_NETWORK_EXCLUDED, KIND_SUCCESS_TURN } from '../lib/classifier.mjs';
+import { classifyLine, KIND_IGNORE_SELF, KIND_FATAL_AUTH, KIND_FATAL_QUOTA, KIND_NETWORK_FAULT, KIND_SERVER_CAPACITY, KIND_NON_NETWORK_EXCLUDED, KIND_SUCCESS_TURN } from '../lib/classifier.mjs';
 import { NetworkBreaker } from '../lib/breaker.mjs';
 import { BehaviorGuard, canonicalToolHash, BEHAVIOR_NONE, BEHAVIOR_WARN, BEHAVIOR_FORCE_ASK, BEHAVIOR_PAUSE } from '../lib/behavior.mjs';
 import { TranscriptTailer } from '../lib/tailer.mjs';
@@ -397,4 +397,125 @@ test('parseProxyUrl supports scheme-less, basic auth, and socks5 URLs safely', (
     host: '127.0.0.1', port: 1080, type: 'socks5', username: 'alice', password: 's3cr3t',
   });
   assert.equal(parseProxyUrl(''), null);
+});
+
+test('server model capacity 503 is classified as SERVER_CAPACITY and never trips global breaker', () => {
+  const { dir, paths } = makeTmpEnv();
+  try {
+    const cfg = defaultConfig();
+    cfg.geminiRoot = dir;
+    const coord = new WatchdogCoordinator(paths, cfg);
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      const line = JSON.stringify({
+        source: 'SYSTEM',
+        type: 'ERROR_MESSAGE',
+        error: `API error (attempt ${attempt}): transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon-high on the server`,
+      });
+      const ev = classifyLine('conv-cap', line);
+      assert.equal(ev.kind, KIND_SERVER_CAPACITY);
+      assert.equal(ev.attemptNum, attempt);
+      coord.handleTranscriptEvent(ev);
+    }
+    assert.equal(coord.breaker.state, STATE_NORMAL);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Stop with fullyIdle=false clears activeConvs, and lease TTL reclaims orphaned active sessions', async () => {
+  const { dir, paths } = makeTmpEnv();
+  try {
+    const cfg = defaultConfig();
+    cfg.geminiRoot = dir;
+    let probeCalls = 0;
+    const coord = new WatchdogCoordinator(paths, cfg, {
+      probeRunner: async () => {
+        probeCalls += 1;
+        return { reachable: false, checkedAt: new Date().toISOString(), errorSummary: 'timeout' };
+      },
+    });
+    const t0 = 1_750_000_000_000;
+
+    // Stop with fullyIdle: false (e.g. background daemon/subagent) must still clear active state
+    coord.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: 'conv-bg' }, t0);
+    assert.equal(coord.activeConvs.has('conv-bg'), true);
+    coord.handleHookEvent({ hookEventName: 'Stop', conversationId: 'conv-bg', fullyIdle: false }, t0 + 5000);
+    assert.equal(coord.activeConvs.size, 0);
+    assert.equal((await coord.runProbeTick(t0 + 6000)).skipped, 'idle');
+    assert.equal(probeCalls, 0);
+
+    // Orphaned session (missed Stop) is reclaimed after 10m lease TTL
+    coord.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: 'conv-orphan' }, t0 + 10_000);
+    assert.equal(coord.activeConvs.has('conv-orphan'), true);
+    const expiredRes = await coord.runProbeTick(t0 + 10_000 + 601_000);
+    assert.equal(expiredRes.skipped, 'idle');
+    assert.equal(coord.activeConvs.size, 0);
+    assert.equal(probeCalls, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('unlock ignores trailing attempt>=2 faults from pre-unlock invocation while tripping on fresh invocation', () => {
+  const { dir, paths } = makeTmpEnv();
+  try {
+    const cfg = defaultConfig();
+    cfg.geminiRoot = dir;
+    const coord = new WatchdogCoordinator(paths, cfg);
+    const t0 = 1_750_000_000_000;
+
+    coord.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: 'conv-retry' }, t0);
+    coord.handleTranscriptEvent({
+      kind: KIND_NETWORK_FAULT, conversationId: 'conv-retry', attemptNum: 1, errorText: 'API error (attempt 1): i/o timeout', createdAt: new Date(t0 + 1000),
+    });
+    coord.handleTranscriptEvent({
+      kind: KIND_NETWORK_FAULT, conversationId: 'conv-retry', attemptNum: 2, errorText: 'API error (attempt 2): i/o timeout', createdAt: new Date(t0 + 5000),
+    });
+    assert.equal(coord.breaker.state, STATE_TRIPPED);
+
+    // User unlocks while language_server's same pre-unlock request emits trailing attempt 3 and 4
+    coord.handleIpc({ op: 'unlock' });
+    assert.equal(coord.breaker.state, STATE_NORMAL);
+
+    coord.handleTranscriptEvent({
+      kind: KIND_NETWORK_FAULT, conversationId: 'conv-retry', attemptNum: 3, errorText: 'API error (attempt 3): i/o timeout', createdAt: new Date(t0 + 15_000),
+    });
+    coord.handleTranscriptEvent({
+      kind: KIND_NETWORK_FAULT, conversationId: 'conv-retry', attemptNum: 4, errorText: 'API error (attempt 4): i/o timeout', createdAt: new Date(t0 + 35_000),
+    });
+    assert.equal(coord.breaker.state, STATE_NORMAL);
+
+    // A brand-new invocation after unlock still trips normally on real network faults
+    coord.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: 'conv-retry' }, t0 + 60_000);
+    coord.handleTranscriptEvent({
+      kind: KIND_NETWORK_FAULT, conversationId: 'conv-retry', attemptNum: 1, errorText: 'API error (attempt 1): i/o timeout', createdAt: new Date(t0 + 61_000),
+    });
+    coord.handleTranscriptEvent({
+      kind: KIND_NETWORK_FAULT, conversationId: 'conv-retry', attemptNum: 2, errorText: 'API error (attempt 2): i/o timeout', createdAt: new Date(t0 + 65_000),
+    });
+    assert.equal(coord.breaker.state, STATE_TRIPPED);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Domain C periodic tickBehavior pauses conversation when active duration budget expires mid-turn', () => {
+  const { dir, paths } = makeTmpEnv();
+  try {
+    const cfg = defaultConfig();
+    cfg.geminiRoot = dir;
+    cfg.behaviorGuard.enabled = true;
+    cfg.behaviorGuard.budgetMaxActiveMin = 2;
+    const coord = new WatchdogCoordinator(paths, cfg);
+    const t0 = 1_750_000_000_000;
+
+    coord.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: 'conv-long' }, t0);
+    assert.equal(coord.tickBehavior(t0 + 60_000).length, 0);
+    const paused = coord.tickBehavior(t0 + 125_000);
+    assert.equal(paused.length, 1);
+    assert.equal(paused[0].convId, 'conv-long');
+    assert.equal(coord.activeConvs.has('conv-long'), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
