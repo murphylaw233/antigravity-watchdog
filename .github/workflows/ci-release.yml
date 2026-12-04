@@ -6,9 +6,15 @@ on:
       - main
     tags:
       - "v*"
+    paths-ignore:
+      - 'macos/**'
+      - '.github/workflows/ci-macos.yml'
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - 'macos/**'
+      - '.github/workflows/ci-macos.yml'
 
 permissions:
   contents: read
